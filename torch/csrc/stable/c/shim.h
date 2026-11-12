@@ -548,6 +548,17 @@ AOTI_TORCH_EXPORT AOTITorchError
 torch_get_current_cuda_blas_handle_v2(bool setup, void** ret_handle);
 #endif // USE_CUDA
 
+struct HeaderOnlyScalarData;
+struct HeaderOnlySymbolicOpaque;
+using HeaderOnlySymbolicHandle = HeaderOnlySymbolicOpaque*;
+
+// Objects are released in the module that allocated them.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_delete_header_only_scalar_object(const HeaderOnlyScalarData* scalar);
+// Consumes an owning handle. Scalar copies share ownership in the extension.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_delete_symbolic_object(HeaderOnlySymbolicHandle symbolic);
+
 // Returns whether torch.set_warn_always(True) is in effect.
 AOTI_TORCH_EXPORT bool torch_is_warn_always_enabled();
 
