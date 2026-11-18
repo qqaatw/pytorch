@@ -55,6 +55,43 @@ static_assert(!std::is_copy_constructible_v<HeaderOnlyScalarData>);
 
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly)
 
+/// HeaderOnlyScalar - A Scalar value for stable ABI extensions. Numeric values
+/// are stored inline; symbolic values use opaque handles owned by libtorch.
+///
+/// [HeaderOnlyScalar vs Scalar note]
+/// Unlike c10::Scalar:
+/// 1. Numeric construction, copying, and access use header-only
+/// implementations.
+///    Numeric payloads use int64_t, uint64_t, double, or a pair of doubles for
+///    complex values. Boolean values retain a separate kind.
+/// 2. Symbolic values can be received, copied, and forwarded, but symbolic
+///    arithmetic and conversion to concrete values are not supported. Copies
+///    retain opaque handles through C shims; moves transfer ownership.
+/// 3. Errors use STD_TORCH_CHECK, which throws std::runtime_error rather than
+///    c10::Error.
+///
+/// Symbolic support and stable dispatcher conversions require PyTorch 2.16+.
+/// This header depends on stable shim declarations; unlike HeaderOnlyArrayRef,
+/// Scalar lifetime code can require linking against libtorch.
+///
+/// [Ownership cheatsheet for extension authors]
+/// - Construct numeric values directly, e.g. HeaderOnlyScalar(3). The default
+///   constructor creates integer zero. Receive symbolic values as kernel
+///   arguments or dispatcher results; this API cannot create new expressions.
+/// - Copy construction/assignment produces an independently usable Scalar.
+///   Symbolic copies share the expression and keep it alive even if the
+///   original Scalar is destroyed or reassigned.
+/// - Moving transfers the value and resets the source to integer zero. The
+///   source remains valid and can be reassigned or destroyed.
+/// - Scope exit and reassignment automatically release the previous value.
+///   Normal Scalar use requires no manual retain, release, or delete calls.
+/// - Return Scalars by value from TORCH_BOX kernels; boxing handles ownership
+///   automatically, including Scalars inside optional/vector results.
+/// - For manual dispatcher calls, detail::from(scalar) borrows the Scalar.
+///   Keep it alive and unmodified until dispatch returns. Do not invalidate
+///   Scalar elements in input containers during that interval.
+/// - Unbox an owning dispatcher result once with detail::to<HeaderOnlyScalar>.
+///   The resulting Scalar manages its lifetime and may be copied or moved.
 class HeaderOnlyScalar {
  public:
   using Kind = HeaderOnlyScalarData::Kind;

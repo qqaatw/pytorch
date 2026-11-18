@@ -355,6 +355,8 @@ struct FromImpl<torch::headeronly::HeaderOnlyScalar> {
       const torch::headeronly::HeaderOnlyScalar& value,
       [[maybe_unused]] uint64_t extension_build_version,
       [[maybe_unused]] bool is_internal) {
+    // Borrows value's record; keep value alive and unmodified until dispatch
+    // returns.
     return torch::stable::detail::from(&value.data());
   }
 };
@@ -1181,6 +1183,9 @@ struct ReturnFromImpl {
 
 template <>
 struct ReturnFromImpl<torch::headeronly::HeaderOnlyScalar> {
+  // FromImpl borrows the input's record. ReturnFromImpl owns a separate record
+  // and retains symbolic handles so they remain valid after the kernel's result
+  // is destroyed.
   static StableIValue call(const torch::headeronly::HeaderOnlyScalar& value) {
     auto data = std::make_unique<HeaderOnlyScalarData>();
     data->kind = value.data().kind;
