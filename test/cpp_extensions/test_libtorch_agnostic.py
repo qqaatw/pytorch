@@ -3,6 +3,8 @@
 import gc
 import importlib
 import math
+import struct
+import sys
 import sysconfig
 import unittest
 import warnings
@@ -2049,7 +2051,9 @@ for warning in w:
     @skipIfTorchVersionLessThan(2, 16)
     @onlyCPU
     @parametrize("value", (*_SCALAR_VALUES, float("inf"), -float("inf"), float("nan")))
-    @parametrize("op_name", ["identity", "copy_move", "dispatch"])
+    @parametrize(
+        "op_name", ["identity", "copy_move", "dispatch", "box_copy", "transfer"]
+    )
     def test_scalar_roundtrip(self, device, value, op_name):
         import libtorch_agn_2_16 as libtorch_agnostic
 
@@ -2080,15 +2084,75 @@ for warning in w:
     @skipIfTorchVersionLessThan(2, 16)
     @onlyCPU
     @parametrize("value", _SCALAR_VALUES)
-    def test_scalar_kind_and_borrowing(self, device, value):
+    def test_scalar_kind(self, device, value):
         import libtorch_agn_2_16 as libtorch_agnostic
 
         ops = libtorch_agnostic.ops
-        self.assertTrue(ops.my_scalar_borrowed(value))
         self.assertEqual(
             ops.my_scalar_kind(value),
             tuple(type(value) is kind for kind in (bool, int, float, complex)),
         )
+
+    @skipIfTorchVersionLessThan(2, 16)
+    @onlyCPU
+    @parametrize(
+        "value,tag",
+        [
+            (-(2**60), 0),
+            (2**60 - 1, 0),
+            (-(2**60) - 1, 4),
+            (2**60, 4),
+            (2**64 - 1, 4),
+            (True, 2),
+            (-0.0, 1),
+            (1.5, 1),
+            (2.0**-149, 1),
+            (0.1, 4),
+            (2.0**-150, 4),
+            (2.0**128, 4),
+            (float("inf"), 4),
+            (float("nan"), 4),
+            (1 + 2j, 4),
+        ],
+    )
+    def test_scalar_tag(self, device, value, tag):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        ops = libtorch_agnostic.ops
+        self.assertEqual(ops.my_scalar_tag(value), tag)
+        self.assertEqual(ops.my_scalar_transfer(value), value)
+
+    @skipIfTorchVersionLessThan(2, 16)
+    @onlyCPU
+    @parametrize("bits", [0x8000000000000000, 0x7FF8000000000042, 0xFFF8000000000001])
+    def test_scalar_double_bits(self, device, bits):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        encoded = struct.pack(">Q", bits)
+        (value,) = struct.unpack(">d", encoded)
+        result = libtorch_agnostic.ops.my_scalar_dispatch(value)
+        self.assertEqual(struct.pack(">d", result), encoded)
+
+    @skipIfTorchVersionLessThan(2, 16)
+    @onlyCPU
+    def test_scalar_nested_ownership(self, device):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        ops = libtorch_agnostic.ops
+        env = ShapeEnv()
+        value = env.create_unbacked_symint()
+        values, tail = ops.my_scalar_nested([None, value, 0.1], value)
+        self.assertEqual(values[0], None)
+        self.assertEqual(values[1].node.expr, value.node.expr)
+        self.assertEqual(values[2], 0.1)
+        self.assertEqual(tail.node.expr, value.node.expr)
+
+        refs = sys.getrefcount(value.node)
+        with self.assertRaisesRegex(RuntimeError, "concrete Scalar or SymInt"):
+            ops.my_scalar_nested([value, env.create_unbacked_symfloat()], value)
+        self.assertEqual(sys.getrefcount(value.node), refs)
 
     @skipIfTorchVersionLessThan(2, 16)
     @onlyCPU
@@ -2222,7 +2286,6 @@ for warning in w:
         ops = libtorch_agnostic.ops
         env = ShapeEnv()
         value = env.create_unbacked_symint()
-        self.assertTrue(ops.my_scalar_borrowed(value))
         result = ops.my_scalar_transfer(value)
         self.assertIs(type(result), type(value))
         self.assertEqual(result.node.expr, value.node.expr)

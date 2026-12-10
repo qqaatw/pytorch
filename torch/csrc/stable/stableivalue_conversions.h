@@ -39,34 +39,10 @@ inline constexpr bool is_std_vector_v = false;
 template <typename T>
 inline constexpr bool is_std_vector_v<std::vector<T>> = true;
 
-template <typename T>
-inline constexpr bool contains_header_only_scalar_v = false;
-
-template <>
-inline constexpr bool
-    contains_header_only_scalar_v<torch::headeronly::HeaderOnlyScalar> = true;
-
-template <typename T>
-inline constexpr bool contains_header_only_scalar_v<std::optional<T>> =
-    contains_header_only_scalar_v<T>;
-
-template <typename T>
-inline constexpr bool contains_header_only_scalar_v<std::vector<T>> =
-    contains_header_only_scalar_v<T>;
-
-template <typename T>
-inline constexpr bool
-    contains_header_only_scalar_v<torch::headeronly::HeaderOnlyArrayRef<T>> =
-        contains_header_only_scalar_v<T>;
-
-template <typename T>
-inline constexpr bool borrows_scalar_storage_v =
-    contains_header_only_scalar_v<T> && !is_header_only_array_ref_v<T>;
-
 // forward declare so that the from/to() implementations in the detail
 // namespace of library.h where the real work is done can compile.
 template <typename T>
-StableIValue from(const T& val);
+StableIValue from(T val);
 template <typename T>
 T to(StableIValue val);
 
@@ -139,6 +115,47 @@ struct FromImpl {
     return result;
   }
 };
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+using torch::headeronly::HeaderOnlyScalar;
+
+inline StableIValue from(HeaderOnlyScalar val) noexcept {
+  return val.release();
+}
+
+template <>
+struct FromImpl<HeaderOnlyScalar> {
+  static StableIValue call(
+      HeaderOnlyScalar val,
+      uint64_t /*extension_build_version*/,
+      bool /*is_internal*/) noexcept {
+    return val.release();
+  }
+
+  static void discard(StableIValue value) noexcept {
+    HeaderOnlyScalar::reclaim(value);
+  }
+};
+#endif
+
+// Immediate values need no cleanup. Owning conversions supply discard() for
+// unwinding a partially boxed or unboxed container without allocating.
+template <typename T, typename = void>
+inline constexpr bool owns_boxed_value_v = false;
+
+template <typename T>
+inline constexpr bool owns_boxed_value_v<
+    T,
+    std::void_t<decltype(FromImpl<T>::discard(StableIValue{}))>> = true;
+
+template <typename T>
+void discard_boxed(StableIValue value) {
+  if constexpr (owns_boxed_value_v<T>) {
+    if (value != 0) {
+      FromImpl<T>::discard(value);
+    }
+  }
+}
 
 // Specialization for torch::headeronly::ScalarType => StableIValue
 // Note that we call into the shim to translate between the user's
@@ -333,12 +350,15 @@ struct FromImpl<std::optional<T>> {
     }
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
 
-    const StableIValue value = detail::FromImpl<T>::call(
-        val.value(), extension_build_version, is_internal);
-
     StableIValue* ivalue_ptr = nullptr;
     TORCH_ERROR_CODE_CHECK(torch_new_stable_ivalue(&ivalue_ptr));
-    *ivalue_ptr = value;
+    try {
+      *ivalue_ptr = detail::FromImpl<T>::call(
+          val.value(), extension_build_version, is_internal);
+    } catch (...) {
+      TORCH_ERROR_CODE_CHECK(torch_delete_stable_ivalue(ivalue_ptr));
+      throw;
+    }
     return torch::stable::detail::from(ivalue_ptr);
 #else
     return torch::stable::detail::from(
@@ -346,21 +366,17 @@ struct FromImpl<std::optional<T>> {
             val.value(), extension_build_version, is_internal)));
 #endif
   }
-};
 
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
-template <>
-struct FromImpl<torch::headeronly::HeaderOnlyScalar> {
-  static StableIValue call(
-      const torch::headeronly::HeaderOnlyScalar& value,
-      [[maybe_unused]] uint64_t extension_build_version,
-      [[maybe_unused]] bool is_internal) {
-    // Borrows value's record; keep value alive and unmodified until dispatch
-    // returns.
-    return torch::stable::detail::from(&value.data());
+  static void discard(StableIValue value) {
+    auto* ptr = detail::to<StableIValue*>(value);
+    discard_boxed<T>(*ptr);
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
+    TORCH_ERROR_CODE_CHECK(torch_delete_stable_ivalue(ptr));
+#else
+    delete ptr;
+#endif
   }
 };
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
 // Specialization for torch::stable::Tensor => StableIValue
 // Returns a new owning reference of the underlying Tensor.
@@ -375,6 +391,11 @@ struct FromImpl<torch::stable::Tensor> {
         aoti_torch_new_tensor_handle(val.get(), &new_ath));
     return torch::stable::detail::from(new_ath);
   }
+
+  static void discard(StableIValue value) {
+    STABLE_TORCH_ERROR_CODE_CHECK(
+        aoti_torch_delete_tensor_object(detail::to<AtenTensorHandle>(value)));
+  }
 };
 
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
@@ -386,6 +407,10 @@ struct FromImpl<torch::stable::SymInt> {
       [[maybe_unused]] uint64_t extension_build_version,
       [[maybe_unused]] bool is_internal) {
     return detail::from(torch::stable::SymInt(val).release());
+  }
+
+  static void discard(StableIValue value) {
+    torch::stable::SymInt::reclaim(detail::to<int64_t>(value));
   }
 };
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
@@ -403,6 +428,11 @@ struct FromImpl<torch::stable::Generator> {
     STABLE_TORCH_ERROR_CODE_CHECK(
         torch_new_generator_handle(val.get(), &new_gen));
     return torch::stable::detail::from(new_gen);
+  }
+
+  static void discard(StableIValue value) {
+    STABLE_TORCH_ERROR_CODE_CHECK(
+        torch_delete_generator(detail::to<AtenGeneratorHandle>(value)));
   }
 };
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
@@ -486,22 +516,41 @@ struct FromImpl<torch::headeronly::HeaderOnlyArrayRef<T>> {
       const torch::headeronly::HeaderOnlyArrayRef<T>& val,
       [[maybe_unused]] uint64_t extension_build_version,
       [[maybe_unused]] bool is_internal) {
-    StableListHandle new_list_handle;
+    StableListHandle list = nullptr;
+    STABLE_TORCH_ERROR_CODE_CHECK(
+        torch_new_list_reserve_size(val.size(), &list));
     try {
-      STABLE_TORCH_ERROR_CODE_CHECK(
-          torch_new_list_reserve_size(val.size(), &new_list_handle));
       for (const auto& elem : val) {
-        STABLE_TORCH_ERROR_CODE_CHECK(torch_list_push_back(
-            new_list_handle, torch::stable::detail::from(elem)));
+        const auto word = detail::from(elem);
+        try {
+          STABLE_TORCH_ERROR_CODE_CHECK(torch_list_push_back(list, word));
+        } catch (...) {
+          discard_boxed<T>(word);
+          throw;
+        }
       }
-      return torch::stable::detail::from(new_list_handle);
-    } catch (const std::runtime_error&) {
-      if (new_list_handle != nullptr) {
-        // clean up memory if an error was thrown
-        STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_list(new_list_handle));
-      }
+    } catch (...) {
+      discard_from(list, 0);
       throw;
     }
+    return detail::from(list);
+  }
+
+  static void discard_from(StableListHandle list, size_t first) {
+    if constexpr (owns_boxed_value_v<T>) {
+      size_t size = 0;
+      STABLE_TORCH_ERROR_CODE_CHECK(torch_list_size(list, &size));
+      for (size_t i = first; i < size; ++i) {
+        StableIValue word = 0;
+        STABLE_TORCH_ERROR_CODE_CHECK(torch_list_get_item(list, i, &word));
+        discard_boxed<T>(word);
+      }
+    }
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_list(list));
+  }
+
+  static void discard(StableIValue value) {
+    discard_from(detail::to<StableListHandle>(value), 0);
   }
 };
 
@@ -516,6 +565,10 @@ struct FromImpl<std::vector<T>> {
       [[maybe_unused]] bool is_internal) {
     return torch::stable::detail::from<
         torch::headeronly::HeaderOnlyArrayRef<T>>(val);
+  }
+
+  static void discard(StableIValue value) {
+    FromImpl<torch::headeronly::HeaderOnlyArrayRef<T>>::discard(value);
   }
 };
 
@@ -553,6 +606,11 @@ struct FromImpl<std::string> {
     STABLE_TORCH_ERROR_CODE_CHECK(
         torch_new_string_handle(val.c_str(), val.length(), &handle))
     return torch::stable::detail::from(handle);
+  }
+
+  static void discard(StableIValue value) {
+    STABLE_TORCH_ERROR_CODE_CHECK(
+        torch_delete_string(detail::to<StringHandle>(value)));
   }
 };
 
@@ -740,53 +798,28 @@ struct ToImpl<std::optional<T>> {
     if (sivp == nullptr) {
       return {};
     }
-    auto inner_val =
-        detail::ToImpl<T>::call(*sivp, extension_build_version, is_internal);
-
-// free the memory associated with StableIValue* sivp
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
-    TORCH_ERROR_CODE_CHECK(torch_delete_stable_ivalue(sivp));
+    std::unique_ptr<StableIValue, decltype(&torch_delete_stable_ivalue)> owner(
+        sivp, torch_delete_stable_ivalue);
 #else
-    delete sivp;
+    std::unique_ptr<StableIValue> owner(sivp);
 #endif
-
-    return std::make_optional(inner_val);
+    return std::make_optional<T>(
+        detail::ToImpl<T>::call(*sivp, extension_build_version, is_internal));
   }
 };
 
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 template <>
-struct ToImpl<torch::headeronly::HeaderOnlyScalar> {
-  static torch::headeronly::HeaderOnlyScalar call(
-      StableIValue value,
-      [[maybe_unused]] uint64_t extension_build_version,
-      [[maybe_unused]] bool is_internal) {
-    using Scalar = torch::headeronly::HeaderOnlyScalar;
-    const auto* data =
-        torch::stable::detail::to<const HeaderOnlyScalarData*>(value);
-    STD_TORCH_CHECK(data != nullptr, "Expected non-null Scalar data");
-    auto owner = std::unique_ptr<
-        const HeaderOnlyScalarData,
-        void (*)(const HeaderOnlyScalarData*)>(
-        data, [](const HeaderOnlyScalarData* scalar) {
-          if (scalar->destroy != nullptr) {
-            scalar->destroy(scalar);
-          }
-        });
-    if (data->kind == Scalar::Kind::SymInt) {
-      STD_TORCH_CHECK(
-          data->flags & HeaderOnlyScalarData::OwnsSymbolic,
-          "Cannot adopt a borrowed symbolic Scalar");
-      STD_TORCH_CHECK(
-          data->value.symint != 0,
-          "Symbolic Scalar ownership was already transferred");
-      return Scalar(
-          torch::stable::SymInt::reclaim(std::exchange(data->value.symint, 0)));
-    }
-    return Scalar::fromData(*data);
+struct ToImpl<HeaderOnlyScalar> {
+  static HeaderOnlyScalar call(
+      StableIValue val,
+      uint64_t /*extension_build_version*/,
+      bool /*is_internal*/) noexcept {
+    return HeaderOnlyScalar::reclaim(val);
   }
 };
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#endif
 
 // Specialization for StableIValue => torch::stable::Tensor
 // The resulting stable::Tensor steals ownership of the input's
@@ -910,22 +943,24 @@ struct ToImpl<std::vector<T>> {
       [[maybe_unused]] uint64_t extension_build_version,
       [[maybe_unused]] bool is_internal) {
     auto list_handle = torch::stable::detail::to<StableListHandle>(val);
-    size_t size;
+    size_t size = 0;
+    size_t consumed = 0;
     try {
       STABLE_TORCH_ERROR_CODE_CHECK(torch_list_size(list_handle, &size));
       std::vector<T> result;
       result.reserve(size);
-      for (size_t i = 0; i < size; i++) {
-        StableIValue element;
+      while (consumed < size) {
+        StableIValue element = 0;
         STABLE_TORCH_ERROR_CODE_CHECK(
-            torch_list_get_item(list_handle, i, &element));
-        result.push_back(torch::stable::detail::to<T>(element));
+            torch_list_get_item(list_handle, consumed, &element));
+        ++consumed;
+        result.push_back(detail::to<T>(element));
       }
       STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_list(list_handle));
       return result;
-    } catch (const std::runtime_error&) {
-      // clean up memory if an exception is thrown, and rethrow
-      STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_list(list_handle));
+    } catch (...) {
+      FromImpl<torch::headeronly::HeaderOnlyArrayRef<T>>::discard_from(
+          list_handle, consumed);
       throw;
     }
   }
@@ -1103,17 +1138,10 @@ struct ToImpl<Tag> {
 // The non-private versions will be used by the extension or headers that
 // the extension includes.
 template <typename T>
-inline StableIValue from(const T& val) {
-  // Scalar inputs borrow storage, including when nested in a list or optional.
-  // Keep the input alive and unmodified until dispatch returns.
+inline StableIValue from(T val) {
   return detail::FromImpl<T>::call(
       val, aoti_torch_abi_version(), /*is_internal=*/false);
 }
-
-template <
-    typename T,
-    std::enable_if_t<borrows_scalar_storage_v<std::remove_cv_t<T>>, int> = 0>
-StableIValue from(T&&) = delete;
 
 template <typename T>
 inline StableIValue from(const std::optional<T>& val) {
@@ -1143,9 +1171,6 @@ inline T to(StableIValue val) {
 // These are used in libtorch
 template <typename T>
 inline StableIValue _from(T val, uint64_t extension_build_version) {
-  static_assert(
-      !borrows_scalar_storage_v<T>,
-      "Scalar inputs must be borrowed by reference");
   return detail::FromImpl<T>::call(
       val, extension_build_version, /*is_internal=*/true);
 }
@@ -1171,137 +1196,6 @@ inline T _to(StableIValue val, uint64_t extension_build_version) {
       val, extension_build_version, /*is_internal=*/true);
 }
 
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
-// Kernel returns outlive the C++ result object and therefore own their storage.
-template <typename T>
-struct ReturnFromImpl {
-  static StableIValue call(const T& value) {
-    return FromImpl<T>::call(value, aoti_torch_abi_version(), false);
-  }
-};
-
-template <>
-struct ReturnFromImpl<torch::headeronly::HeaderOnlyScalar> {
-  // FromImpl borrows the input's record. ReturnFromImpl owns a separate record
-  // and retains symbolic integers so they remain valid after the kernel's
-  // result is destroyed.
-  static StableIValue call(const torch::headeronly::HeaderOnlyScalar& value) {
-    auto data = std::make_unique<HeaderOnlyScalarData>();
-    data->kind = value.data().kind;
-    data->value = value.data().value;
-    if (value.isSymInt()) {
-      data->value.symint = value.toSymInt().release();
-      data->flags = HeaderOnlyScalarData::OwnsSymbolic;
-    }
-    data->destroy = [](const HeaderOnlyScalarData* scalar) {
-      if (scalar->flags & HeaderOnlyScalarData::OwnsSymbolic) {
-        torch::stable::SymInt::reclaim(scalar->value.symint);
-      }
-      delete scalar;
-    };
-    return from(static_cast<const HeaderOnlyScalarData*>(data.release()));
-  }
-
-  static void destroy(StableIValue value) {
-    const auto* data = to<const HeaderOnlyScalarData*>(value);
-    data->destroy(data);
-  }
-};
-
-template <typename T>
-struct ReturnFromImpl<std::optional<T>> {
-  static StableIValue call(const std::optional<T>& value) {
-    if constexpr (!contains_header_only_scalar_v<T>) {
-      return FromImpl<std::optional<T>>::call(
-          value, aoti_torch_abi_version(), false);
-    } else {
-      if (!value.has_value()) {
-        return from(std::nullopt);
-      }
-      StableIValue* data = nullptr;
-      STABLE_TORCH_ERROR_CODE_CHECK(torch_new_stable_ivalue(&data));
-      try {
-        *data = ReturnFromImpl<T>::call(*value);
-      } catch (...) {
-        STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_stable_ivalue(data));
-        throw;
-      }
-      return from(data);
-    }
-  }
-
-  static void destroy(StableIValue value) {
-    auto* data = to<StableIValue*>(value);
-    if (data != nullptr) {
-      ReturnFromImpl<T>::destroy(*data);
-      STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_stable_ivalue(data));
-    }
-  }
-};
-
-template <typename T>
-struct ReturnFromImpl<torch::headeronly::HeaderOnlyArrayRef<T>> {
-  static StableIValue call(torch::headeronly::HeaderOnlyArrayRef<T> values) {
-    if constexpr (!contains_header_only_scalar_v<T>) {
-      return FromImpl<torch::headeronly::HeaderOnlyArrayRef<T>>::call(
-          values, aoti_torch_abi_version(), false);
-    } else {
-      StableListHandle list = nullptr;
-      STABLE_TORCH_ERROR_CODE_CHECK(
-          torch_new_list_reserve_size(values.size(), &list));
-      try {
-        for (const auto& value : values) {
-          const auto element = ReturnFromImpl<T>::call(value);
-          try {
-            STABLE_TORCH_ERROR_CODE_CHECK(torch_list_push_back(list, element));
-          } catch (...) {
-            ReturnFromImpl<T>::destroy(element);
-            throw;
-          }
-        }
-      } catch (...) {
-        destroy(from(list));
-        throw;
-      }
-      return from(list);
-    }
-  }
-
-  static void destroy(StableIValue value) {
-    auto list = to<StableListHandle>(value);
-    size_t size = 0;
-    STABLE_TORCH_ERROR_CODE_CHECK(torch_list_size(list, &size));
-    for (size_t i = 0; i < size; ++i) {
-      StableIValue element = 0;
-      STABLE_TORCH_ERROR_CODE_CHECK(torch_list_get_item(list, i, &element));
-      ReturnFromImpl<T>::destroy(element);
-    }
-    STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_list(list));
-  }
-};
-
-template <typename T>
-struct ReturnFromImpl<std::vector<T>> {
-  static StableIValue call(const std::vector<T>& values) {
-    return ReturnFromImpl<torch::headeronly::HeaderOnlyArrayRef<T>>::call(
-        values);
-  }
-
-  static void destroy(StableIValue value) {
-    ReturnFromImpl<torch::headeronly::HeaderOnlyArrayRef<T>>::destroy(value);
-  }
-};
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
-
-template <typename T>
-StableIValue box_return(const T& value) {
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
-  return ReturnFromImpl<T>::call(value);
-#else
-  return from<T>(value);
-#endif
-}
-
 HIDDEN_NAMESPACE_END(torch, stable, detail)
 
 // [global from/to deprecation note]
@@ -1315,9 +1209,6 @@ HIDDEN_NAMESPACE_END(torch, stable, detail)
 template <typename T>
 [[deprecated("Use torch::stable::detail::from instead.")]]
 inline StableIValue from(T val) {
-  static_assert(
-      !torch::stable::detail::contains_header_only_scalar_v<T>,
-      "Use torch::stable::detail::from with a live Scalar input");
   return torch::stable::detail::from(val);
 }
 
@@ -1326,9 +1217,6 @@ inline StableIValue from(T val) {
 template <typename T>
 [[deprecated("Use torch::stable::detail::from instead.")]]
 inline StableIValue from(const std::optional<T>& val) {
-  static_assert(
-      !torch::stable::detail::contains_header_only_scalar_v<T>,
-      "Use torch::stable::detail::from with a live Scalar input");
   return torch::stable::detail::from(val);
 }
 

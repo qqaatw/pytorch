@@ -23,12 +23,9 @@
 #include <torch/csrc/shim_conversion_utils.h>
 #include <torch/csrc/shim_exception_state.h>
 #include <torch/csrc/stable/c/shim.h>
-#include <torch/headeronly/core/Scalar.h>
 
-#include <array>
 #include <cstring>
 #include <iomanip>
-#include <new>
 #include <type_traits>
 
 // The stable conversion currently uses c10::SymInt's data_ word directly.
@@ -50,113 +47,6 @@ static int64_t symint_to_word(c10::SymInt value) {
   return word;
 }
 
-// Turn a borrowed word into a temporary owner before calling into the node.
-static c10::SymInt copy_symint_from_word(int64_t word) {
-  auto value = c10::SymInt(c10::SymInt::UNCHECKED, word);
-  if (value.is_heap_allocated()) {
-    c10::raw::intrusive_ptr::incref(value.toSymNodeImplUnowned());
-  }
-  return value;
-}
-
-static void scalar_data_from_ivalue(
-    const c10::IValue& value,
-    HeaderOnlyScalarData& result) {
-  using Kind = HeaderOnlyScalarData::Kind;
-  auto* data = &result;
-  if (value.isInt()) {
-    data->kind = Kind::Int;
-    data->value.integer = value.toInt();
-  } else if (value.isUnsigned()) {
-    data->kind = Kind::UInt;
-    data->value.unsigned_integer = value.toUInt();
-  } else if (value.isDouble()) {
-    data->kind = Kind::Double;
-    data->value.floating = value.toDouble();
-  } else if (value.isBool()) {
-    data->kind = Kind::Bool;
-    data->value.integer = value.toBool();
-  } else if (value.isComplexDouble()) {
-    data->kind = Kind::Complex;
-    const auto complex = value.toComplexDouble();
-    data->value.complex = {complex.real(), complex.imag()};
-  } else {
-    TORCH_CHECK(value.isSymInt(), "Expected a concrete Scalar or SymInt");
-    data->kind = Kind::SymInt;
-    data->value.symint = symint_to_word(value.toSymInt());
-    data->flags = HeaderOnlyScalarData::OwnsSymbolic;
-  }
-}
-
-// Common input arities use stack storage. Overflow blocks keep nested-list
-// element addresses stable without allocating an object for each Scalar.
-class ScalarInputArena {
- public:
-  ScalarInputArena() = default;
-  ScalarInputArena(const ScalarInputArena&) = delete;
-  ScalarInputArena& operator=(const ScalarInputArena&) = delete;
-  ScalarInputArena(ScalarInputArena&&) = delete;
-  ScalarInputArena& operator=(ScalarInputArena&&) = delete;
-
-  HeaderOnlyScalarData* add(const c10::IValue& value) {
-    HeaderOnlyScalarData* data = nullptr;
-    if (size_ < kBlockSize) {
-      data = new (&inline_[size_]) HeaderOnlyScalarData{};
-    } else {
-      const auto index = size_ - kBlockSize;
-      if (index / kBlockSize == overflow_.size()) {
-        overflow_.push_back(std::make_unique<Block>());
-      }
-      data = &(*overflow_[index / kBlockSize])[index % kBlockSize];
-    }
-    scalar_data_from_ivalue(value, *data);
-    ++size_;
-    return data;
-  }
-
-  ~ScalarInputArena() {
-    for (size_t i = 0; i < size_; ++i) {
-      const auto& data = i < kBlockSize
-          ? *std::launder(reinterpret_cast<HeaderOnlyScalarData*>(&inline_[i]))
-          : (*overflow_[(i - kBlockSize) / kBlockSize])
-                [(i - kBlockSize) % kBlockSize];
-      if (data.kind == HeaderOnlyScalarData::Kind::SymInt) {
-        c10::SymInt(c10::SymInt::UNCHECKED, data.value.symint);
-      }
-    }
-  }
-
- private:
-  static constexpr size_t kBlockSize = 8;
-  using Block = std::array<HeaderOnlyScalarData, kBlockSize>;
-  using Storage = std::aligned_storage_t<
-      sizeof(HeaderOnlyScalarData),
-      alignof(HeaderOnlyScalarData)>;
-  std::array<Storage, kBlockSize> inline_{};
-  std::vector<std::unique_ptr<Block>> overflow_;
-  size_t size_ = 0;
-};
-
-static c10::IValue scalar_data_to_ivalue(const HeaderOnlyScalarData* data) {
-  using Kind = HeaderOnlyScalarData::Kind;
-  switch (data->kind) {
-    case Kind::Int:
-      return c10::IValue(data->value.integer);
-    case Kind::UInt:
-      return c10::IValue(data->value.unsigned_integer);
-    case Kind::Double:
-      return c10::IValue(data->value.floating);
-    case Kind::Bool:
-      return c10::IValue(static_cast<bool>(data->value.integer));
-    case Kind::Complex:
-      return c10::IValue(c10::complex<double>(
-          data->value.complex.real, data->value.complex.imag));
-    case Kind::SymInt:
-      return c10::IValue(copy_symint_from_word(data->value.symint));
-  }
-  TORCH_CHECK(false, "Unknown Scalar kind");
-}
-
 static void check_target_version(
     uint64_t extension_build_version,
     uint64_t extension_target_version) {
@@ -176,10 +66,11 @@ static void check_target_version(
 }
 
 AOTITorchError torch_new_list_reserve_size(size_t size, StableListHandle* ret) {
-  auto list_ptr = std::make_unique<std::vector<StableIValue>>();
-  list_ptr->reserve(size);
-  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
-      { *ret = list_pointer_to_list_handle(list_ptr.release()); });
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    auto list_ptr = std::make_unique<std::vector<StableIValue>>();
+    list_ptr->reserve(size);
+    *ret = list_pointer_to_list_handle(list_ptr.release());
+  });
 }
 
 AOTI_TORCH_EXPORT AOTITorchError
@@ -228,12 +119,103 @@ torch_delete_list(StableListHandle list_handle) {
   });
 }
 
+using torch::headeronly::HeaderOnlyScalar;
+
+static HeaderOnlyScalar scalar_from_ivalue(const c10::IValue& value) {
+  if (value.isInt()) {
+    return value.toInt();
+  }
+  if (value.isUnsigned()) {
+    return value.toUInt();
+  }
+  if (value.isDouble()) {
+    return value.toDouble();
+  }
+  if (value.isBool()) {
+    return value.toBool();
+  }
+  if (value.isComplexDouble()) {
+    return value.toComplexDouble();
+  }
+  TORCH_CHECK(value.isSymInt(), "Expected a concrete Scalar or SymInt");
+  return torch::stable::SymInt::reclaim(symint_to_word(value.toSymInt()));
+}
+
+static c10::IValue scalar_to_ivalue(const HeaderOnlyScalar& scalar) {
+  using Kind = HeaderOnlyScalar::Kind;
+  switch (scalar.kind()) {
+    case Kind::Int:
+      return c10::IValue(scalar.toLong());
+    case Kind::UInt:
+      return c10::IValue(scalar.toUInt64());
+    case Kind::Double:
+      return c10::IValue(scalar.toDouble());
+    case Kind::Bool:
+      return c10::IValue(scalar.toBool());
+    case Kind::Complex:
+      return c10::IValue(scalar.toComplexDouble());
+    case Kind::SymInt:
+      return c10::IValue(
+          c10::SymInt(c10::SymInt::UNCHECKED, scalar.toSymInt().release()));
+  }
+  TORCH_CHECK(false, "Unknown Scalar kind");
+}
+
+// Unwind only the words that have not yet been consumed.
+static void discard_boxed(
+    const c10::TypePtr& type,
+    StableIValue word,
+    uint64_t target_version) {
+  if (word == 0) {
+    return;
+  }
+  switch (type->kind()) {
+    case c10::TypeKind::TensorType:
+      torch::stable::detail::discard_boxed<torch::stable::Tensor>(word);
+      break;
+    case c10::TypeKind::GeneratorType:
+      torch::stable::detail::discard_boxed<torch::stable::Generator>(word);
+      break;
+    case c10::TypeKind::StringType:
+      torch::stable::detail::discard_boxed<std::string>(word);
+      break;
+    case c10::TypeKind::SymIntType:
+      if (target_version >= TORCH_VERSION_2_16_0) {
+        torch::stable::detail::discard_boxed<torch::stable::SymInt>(word);
+      }
+      break;
+    case c10::TypeKind::NumberType:
+      HeaderOnlyScalar::reclaim(word);
+      break;
+    case c10::TypeKind::ListType: {
+      const auto elem_type = type->castRaw<c10::ListType>()->getElementType();
+      std::unique_ptr<std::vector<StableIValue>> list(
+          list_handle_to_list_pointer(
+              torch::stable::detail::to<StableListHandle>(word)));
+      for (auto elem : *list) {
+        discard_boxed(elem_type, elem, target_version);
+      }
+      break;
+    }
+    case c10::TypeKind::OptionalType: {
+      std::unique_ptr<StableIValue> elem(
+          torch::stable::detail::to<StableIValue*>(word));
+      discard_boxed(
+          type->castRaw<c10::OptionalType>()->getElementType(),
+          *elem,
+          target_version);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
 static StableIValue from_ivalue(
     const c10::TypePtr& type,
     const c10::IValue& ivalue,
     uint64_t extension_build_version,
-    uint64_t extension_target_version,
-    ScalarInputArena* scalar_inputs = nullptr) {
+    uint64_t extension_target_version) {
   switch (type->kind()) {
     case c10::TypeKind::TensorType: {
       AtenTensorHandle ath = torch::aot_inductor::new_tensor_handle(
@@ -244,25 +226,11 @@ static StableIValue from_ivalue(
       return torch::stable::detail::_from(
           ivalue.toInt(), extension_build_version);
     }
+    case c10::TypeKind::NumberType:
+      return scalar_from_ivalue(ivalue).release();
     case c10::TypeKind::FloatType: {
       return torch::stable::detail::_from(
           ivalue.toDouble(), extension_build_version);
-    }
-    case c10::TypeKind::NumberType: {
-      if (scalar_inputs != nullptr) {
-        return torch::stable::detail::_from(
-            scalar_inputs->add(ivalue), extension_build_version);
-      }
-      auto data = std::make_unique<HeaderOnlyScalarData>();
-      scalar_data_from_ivalue(ivalue, *data);
-      data->destroy = [](const HeaderOnlyScalarData* scalar) {
-        if (scalar->kind == HeaderOnlyScalarData::Kind::SymInt) {
-          c10::SymInt(c10::SymInt::UNCHECKED, scalar->value.symint);
-        }
-        delete scalar;
-      };
-      return torch::stable::detail::_from(
-          data.release(), extension_build_version);
     }
     case c10::TypeKind::BoolType: {
       return torch::stable::detail::_from(
@@ -320,29 +288,33 @@ static StableIValue from_ivalue(
         return torch::stable::detail::_from(
             std::nullopt, extension_build_version);
       }
-      const StableIValue value = from_ivalue(
+      auto data = std::make_unique<StableIValue>();
+      *data = from_ivalue(
           inner_type,
           ivalue,
           extension_build_version,
-          extension_target_version,
-          scalar_inputs);
-      StableIValue* sivp = nullptr;
-      TORCH_ERROR_CODE_CHECK(torch_new_stable_ivalue(&sivp));
-      *sivp = value;
-      return torch::stable::detail::_from(sivp, extension_build_version);
+          extension_target_version);
+      return torch::stable::detail::_from(
+          data.release(), extension_build_version);
     }
     case c10::TypeKind::ListType: {
       auto inner_type = type->castRaw<c10::ListType>()->getElementType();
       auto ivalue_list = ivalue.toList();
       auto stableivalue_list = std::make_unique<std::vector<StableIValue>>();
       stableivalue_list->reserve(ivalue_list.size());
-      for (const auto& elem : ivalue_list) {
-        stableivalue_list->emplace_back(from_ivalue(
-            inner_type,
-            elem,
-            extension_build_version,
-            extension_target_version,
-            scalar_inputs));
+      try {
+        for (const auto& elem : ivalue_list) {
+          stableivalue_list->emplace_back(from_ivalue(
+              inner_type,
+              elem,
+              extension_build_version,
+              extension_target_version));
+        }
+      } catch (...) {
+        for (auto word : *stableivalue_list) {
+          discard_boxed(inner_type, word, extension_target_version);
+        }
+        throw;
       }
       return torch::stable::detail::_from(
           list_pointer_to_list_handle(stableivalue_list.release()),
@@ -390,24 +362,11 @@ static c10::IValue to_ivalue(
       return c10::IValue(torch::stable::detail::_to<int64_t>(
           stable_ivalue, extension_build_version));
     }
+    case c10::TypeKind::NumberType:
+      return scalar_to_ivalue(HeaderOnlyScalar::reclaim(stable_ivalue));
     case c10::TypeKind::FloatType: {
       return c10::IValue(torch::stable::detail::_to<double>(
           stable_ivalue, extension_build_version));
-    }
-    case c10::TypeKind::NumberType: {
-      const auto* data =
-          torch::stable::detail::_to<const HeaderOnlyScalarData*>(
-              stable_ivalue, extension_build_version);
-      TORCH_CHECK(data != nullptr, "Expected non-null Scalar data");
-      auto owner = std::unique_ptr<
-          const HeaderOnlyScalarData,
-          void (*)(const HeaderOnlyScalarData*)>(
-          data, [](const HeaderOnlyScalarData* scalar) {
-            if (scalar->destroy != nullptr) {
-              scalar->destroy(scalar);
-            }
-          });
-      return scalar_data_to_ivalue(data);
     }
     case c10::TypeKind::BoolType: {
       return c10::IValue(torch::stable::detail::_to<bool>(
@@ -474,30 +433,37 @@ static c10::IValue to_ivalue(
           torch::stable::detail::_from(std::nullopt, extension_build_version)) {
         return c10::IValue();
       }
-      StableIValue* sivp = torch::stable::detail::_to<StableIValue*>(
-          stable_ivalue, extension_build_version);
-      auto ival = to_ivalue(
+      std::unique_ptr<StableIValue> sivp(
+          torch::stable::detail::_to<StableIValue*>(
+              stable_ivalue, extension_build_version));
+      return to_ivalue(
           inner_type, *sivp, extension_build_version, extension_target_version);
-      TORCH_ERROR_CODE_CHECK(torch_delete_stable_ivalue(sivp));
-      return ival;
     }
     case c10::TypeKind::ListType: {
       auto inner_type = type->castRaw<c10::ListType>()->getElementType();
       auto list_handle = torch::stable::detail::_to<StableListHandle>(
           stable_ivalue, extension_build_version);
-      std::vector<StableIValue>* stableivalue_list =
-          list_handle_to_list_pointer(list_handle);
-      auto ivalue_list = c10::impl::GenericList(inner_type);
-      ivalue_list.reserve(stableivalue_list->size());
-      for (const auto& elem : *stableivalue_list) {
-        ivalue_list.emplace_back(to_ivalue(
-            inner_type,
-            elem,
-            extension_build_version,
-            extension_target_version));
+      std::unique_ptr<std::vector<StableIValue>> words(
+          list_handle_to_list_pointer(list_handle));
+      size_t consumed = 0;
+      try {
+        auto values = c10::impl::GenericList(inner_type);
+        values.reserve(words->size());
+        while (consumed < words->size()) {
+          values.emplace_back(to_ivalue(
+              inner_type,
+              (*words)[consumed++],
+              extension_build_version,
+              extension_target_version));
+        }
+        return values;
+      } catch (...) {
+        for (; consumed < words->size(); ++consumed) {
+          discard_boxed(
+              inner_type, (*words)[consumed], extension_target_version);
+        }
+        throw;
       }
-      TORCH_ERROR_CODE_CHECK(torch_delete_list(list_handle));
-      return ivalue_list;
     }
     case c10::TypeKind::StringType: {
       return c10::IValue(torch::stable::detail::_to<std::string>(
@@ -522,6 +488,53 @@ static c10::IValue to_ivalue(
   }
 }
 
+static void box_stack(
+    const std::vector<c10::Argument>& arguments,
+    torch::jit::Stack& values,
+    StableIValue* words,
+    uint64_t build_version,
+    uint64_t target_version) {
+  size_t first = arguments.size();
+  try {
+    while (first > 0) {
+      words[first - 1] = from_ivalue(
+          arguments[first - 1].real_type(),
+          torch::jit::pop(values),
+          build_version,
+          target_version);
+      --first;
+    }
+  } catch (...) {
+    for (; first < arguments.size(); ++first) {
+      discard_boxed(arguments[first].real_type(), words[first], target_version);
+    }
+    throw;
+  }
+}
+
+static void unbox_stack(
+    const std::vector<c10::Argument>& arguments,
+    const StableIValue* words,
+    torch::jit::Stack& values,
+    uint64_t build_version,
+    uint64_t target_version) {
+  size_t consumed = 0;
+  try {
+    values.reserve(values.size() + arguments.size());
+    while (consumed < arguments.size()) {
+      const auto i = consumed++;
+      values.emplace_back(to_ivalue(
+          arguments[i].real_type(), words[i], build_version, target_version));
+    }
+  } catch (...) {
+    for (; consumed < arguments.size(); ++consumed) {
+      discard_boxed(
+          arguments[consumed].real_type(), words[consumed], target_version);
+    }
+    throw;
+  }
+}
+
 class StableIValueBoxedKernel : public c10::OperatorKernel {
  public:
   StableIValueBoxedKernel(
@@ -539,39 +552,23 @@ class StableIValueBoxedKernel : public c10::OperatorKernel {
     const auto& schema = op.schema();
     const auto num_returns = schema.returns().size();
     const auto num_arguments = schema.arguments().size();
-    ScalarInputArena scalar_inputs;
 
     auto ministack =
         std::make_unique<StableIValue[]>(std::max(num_arguments, num_returns));
 
-    for (const auto idx : c10::irange(num_arguments)) {
-      const auto ministack_idx = num_arguments - idx - 1;
-      const c10::TypePtr& arg_type =
-          schema.arguments()[ministack_idx].real_type();
-      ministack[ministack_idx] = from_ivalue(
-          arg_type,
-          torch::jit::pop(stack),
-          extension_build_version_,
-          extension_target_version_,
-          &scalar_inputs);
-    }
-
-    // boxed function is going to take a stack of StableIValues, cast them to
-    // our schema values, and run the function and modify the StableIValue stack
+    box_stack(
+        schema.arguments(),
+        *stack,
+        ministack.get(),
+        extension_build_version_,
+        extension_target_version_);
     fn_(ministack.get(), num_arguments, num_returns);
-
-    // read the output from the end of the stack and wrap that back into
-    // IValue from StableIValue
-    for (const auto idx : c10::irange(num_returns)) {
-      const c10::TypePtr& ret_type = schema.returns()[idx].real_type();
-      torch::jit::push(
-          stack,
-          to_ivalue(
-              ret_type,
-              ministack[idx],
-              extension_build_version_,
-              extension_target_version_));
-    }
+    unbox_stack(
+        schema.returns(),
+        ministack.get(),
+        *stack,
+        extension_build_version_,
+        extension_target_version_);
   }
 
  private:
@@ -761,8 +758,6 @@ static void call_dispatcher(
   const auto op =
       c10::Dispatcher::singleton().findSchemaOrThrow(opName, overloadName);
   const auto& schema = op.schema();
-  const auto num_returns = schema.returns().size();
-  const auto num_arguments = schema.arguments().size();
 
   torch::jit::Stack ivalue_stack;
   // Check if we need an adapter for this operation
@@ -775,37 +770,21 @@ static void call_dispatcher(
     ivalue_stack = (*adapter)(
         schema, stack, extension_build_version, extension_target_version);
   } else {
-    // No adapter needed - convert directly using the current schema.
-    // we will only need max(num_args, num_returns)
-    ivalue_stack.reserve(std::max(num_arguments, num_returns));
-
-    // convert StableIValue stack to c10::IValue stack
-    for (const auto idx : c10::irange(num_arguments)) {
-      auto stable_ivalue = stack[idx];
-      auto arg_type = schema.arguments()[idx].real_type();
-      torch::jit::push(
-          ivalue_stack,
-          to_ivalue(
-              arg_type,
-              stable_ivalue,
-              extension_build_version,
-              extension_target_version));
-    }
-  }
-
-  op.callBoxed(ivalue_stack);
-
-  // there should then be num_returns IValues on the stack, which
-  // we will convert to StableIValue and repopulate user input stack
-  for (const auto idx : c10::irange(num_returns)) {
-    const auto stack_idx = num_returns - idx - 1;
-    const c10::TypePtr& ret_type = schema.returns()[idx].real_type();
-    stack[stack_idx] = from_ivalue(
-        ret_type,
-        torch::jit::pop(ivalue_stack),
+    unbox_stack(
+        schema.arguments(),
+        stack,
+        ivalue_stack,
         extension_build_version,
         extension_target_version);
   }
+
+  op.callBoxed(ivalue_stack);
+  box_stack(
+      schema.returns(),
+      ivalue_stack,
+      stack,
+      extension_build_version,
+      extension_target_version);
 }
 
 AOTITorchError aoti_torch_call_dispatcher(
@@ -1513,6 +1492,15 @@ AOTITorchError torch_delete_stable_ivalue(StableIValue* value) {
 AOTITorchError torch_symint_from_int(int64_t value, int64_t* ret_word) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
       { *ret_word = symint_to_word(c10::SymInt(value)); });
+}
+
+// Turn a borrowed word into a temporary owner before calling into the node.
+static c10::SymInt copy_symint_from_word(int64_t word) {
+  auto value = c10::SymInt(c10::SymInt::UNCHECKED, word);
+  if (value.is_heap_allocated()) {
+    c10::raw::intrusive_ptr::incref(value.toSymNodeImplUnowned());
+  }
+  return value;
 }
 
 AOTITorchError torch_symint_guard_int(

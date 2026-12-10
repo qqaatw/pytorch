@@ -183,7 +183,20 @@ template <class... T, std::size_t... I>
 std::tuple<T...> unbox_to_tuple_impl(
     StableIValue* stack,
     std::index_sequence<I...> /*unused*/) {
-  return std::make_tuple(to<T>(stack[I])...);
+  if constexpr ((owns_boxed_value_v<T> || ...)) {
+    size_t consumed = 0;
+    try {
+      return std::tuple<T...>{[&] {
+        ++consumed;
+        return to<T>(stack[I]);
+      }()...};
+    } catch (...) {
+      ((I >= consumed ? discard_boxed<T>(stack[I]) : void()), ...);
+      throw;
+    }
+  } else {
+    return std::make_tuple(to<T>(stack[I])...);
+  }
 }
 
 template <class... T>
@@ -197,13 +210,23 @@ void box_from_tuple_impl(
     StableIValue* stack,
     std::tuple<T...> vals,
     std::index_sequence<I...> /*unused*/) {
-  ((stack[I] = box_return<T>(std::get<I>(vals))), ...);
+  if constexpr ((owns_boxed_value_v<T> || ...)) {
+    size_t written = 0;
+    try {
+      ((stack[I] = from(std::move(std::get<I>(vals))), ++written), ...);
+    } catch (...) {
+      ((I < written ? discard_boxed<T>(stack[I]) : void()), ...);
+      throw;
+    }
+  } else {
+    ((stack[I] = from<T>(std::get<I>(vals))), ...);
+  }
 }
 
 template <class... T>
 void box_from_tuple(StableIValue* stack, std::tuple<T...> vals) {
   box_from_tuple_impl<T...>(
-      stack, vals, std::make_index_sequence<sizeof...(T)>());
+      stack, std::move(vals), std::make_index_sequence<sizeof...(T)>());
 }
 
 template <
@@ -247,7 +270,7 @@ struct boxer_impl<
     std::tuple<unbox_type_t<ParameterTypes>...> args =
         unbox_to_tuple<unbox_type_t<ParameterTypes>...>(stack);
     auto res = std::apply(func, args);
-    box_from_tuple<ReturnTypes...>(stack, res);
+    box_from_tuple<ReturnTypes...>(stack, std::move(res));
   }
 };
 
@@ -281,7 +304,7 @@ struct boxer_impl<
     std::tuple<unbox_type_t<ParameterTypes>...> args =
         unbox_to_tuple<unbox_type_t<ParameterTypes>...>(stack);
     auto res = std::apply(func, args);
-    stack[0] = box_return<ReturnType>(res);
+    stack[0] = from(std::move(res));
   }
 };
 
