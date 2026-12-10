@@ -4,20 +4,21 @@
 #include <torch/headeronly/util/Exception.h>
 #include <torch/headeronly/util/TypeCast.h>
 
-#include <torch/csrc/stable/macros.h>
+#include <torch/csrc/stable/symint.h>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
 #include <utility>
 
-struct HeaderOnlySymbolicOpaque;
-
 // This layout is shared across the stable ABI. Numeric values are stored
-// inline; symbolic pointers refer to objects owned by libtorch.
+// inline. Symbolic integers use the stable SymInt encoded word.
 struct HeaderOnlyScalarData {
   HeaderOnlyScalarData() = default;
   HeaderOnlyScalarData(const HeaderOnlyScalarData&) = delete;
   HeaderOnlyScalarData& operator=(const HeaderOnlyScalarData&) = delete;
+  HeaderOnlyScalarData(HeaderOnlyScalarData&&) = delete;
+  HeaderOnlyScalarData& operator=(HeaderOnlyScalarData&&) = delete;
+  ~HeaderOnlyScalarData() = default;
 
   enum class Kind : uint32_t {
     Int,
@@ -26,8 +27,6 @@ struct HeaderOnlyScalarData {
     Bool,
     Complex,
     SymInt,
-    SymFloat,
-    SymBool,
   };
 
   static constexpr uint32_t OwnsSymbolic = 1;
@@ -41,9 +40,9 @@ struct HeaderOnlyScalarData {
       double real;
       double imag;
     } complex;
-    // Owning records relinquish this handle when unboxed. Borrowed records
+    // Owning records relinquish the encoded word when unboxed. Borrowed records
     // never permit ownership transfer, even though this slot is mutable.
-    mutable HeaderOnlySymbolicOpaque* symbolic;
+    mutable int64_t symint;
   } value{};
   // Null for borrowed storage; otherwise releases storage in its allocating
   // module.
@@ -55,8 +54,14 @@ static_assert(!std::is_copy_constructible_v<HeaderOnlyScalarData>);
 
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly)
 
+// Older targets have no SymInt member and need a distinct type when linked
+// into the same extension as code targeting 2.16 or later.
+#if TORCH_FEATURE_VERSION < TORCH_VERSION_2_16_0
+inline namespace scalar_pre_2_16 {
+#endif
+
 /// HeaderOnlyScalar - A Scalar value for stable ABI extensions. Numeric values
-/// are stored inline; symbolic values use opaque handles owned by libtorch.
+/// are stored inline. Symbolic integers share a torch::stable::SymInt node.
 ///
 /// [HeaderOnlyScalar vs Scalar note]
 /// Unlike c10::Scalar:
@@ -64,9 +69,8 @@ HIDDEN_NAMESPACE_BEGIN(torch, headeronly)
 /// implementations.
 ///    Numeric payloads use int64_t, uint64_t, double, or a pair of doubles for
 ///    complex values. Boolean values retain a separate kind.
-/// 2. Symbolic values can be received, copied, and forwarded, but symbolic
-///    arithmetic and conversion to concrete values are not supported. Copies
-///    retain opaque handles through C shims; moves transfer ownership.
+/// 2. Symbolic support is limited to integers. Use toSymInt() to keep the
+///    expression symbolic or to explicitly guard it through stable::SymInt.
 /// 3. Errors use STD_TORCH_CHECK, which throws std::runtime_error rather than
 ///    c10::Error.
 ///
@@ -76,8 +80,8 @@ HIDDEN_NAMESPACE_BEGIN(torch, headeronly)
 ///
 /// [Ownership cheatsheet for extension authors]
 /// - Construct numeric values directly, e.g. HeaderOnlyScalar(3). The default
-///   constructor creates integer zero. Receive symbolic values as kernel
-///   arguments or dispatcher results; this API cannot create new expressions.
+///   constructor creates integer zero. Construct symbolic values from
+///   stable::SymInt or receive them as kernel arguments or dispatcher results.
 /// - Copy construction/assignment produces an independently usable Scalar.
 ///   Symbolic copies share the expression and keep it alive even if the
 ///   original Scalar is destroyed or reassigned.
@@ -97,43 +101,34 @@ class HeaderOnlyScalar {
   using Kind = HeaderOnlyScalarData::Kind;
 
   HeaderOnlyScalar() = default;
+  ~HeaderOnlyScalar() = default;
 
   HeaderOnlyScalar(const HeaderOnlyScalar& other) {
-    copy_payload(other.data_);
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
-    if (isSymbolic()) {
-      STABLE_TORCH_ERROR_CODE_CHECK(
-          torch_retain_symbolic_object(data_.value.symbolic));
-    }
-#endif
+    *this = other;
   }
 
   HeaderOnlyScalar& operator=(const HeaderOnlyScalar& other) {
-    if (this != &other) {
-      HeaderOnlyScalar copy(other);
-      *this = std::move(copy);
-    }
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+    symint_ = other.symint_;
+#endif
+    copy_payload(other.data_);
     return *this;
   }
 
   HeaderOnlyScalar(HeaderOnlyScalar&& other) noexcept {
-    copy_payload(other.data_);
-    other.data_.kind = Kind::Int;
-    other.data_.value.integer = 0;
+    *this = std::move(other);
   }
 
   HeaderOnlyScalar& operator=(HeaderOnlyScalar&& other) noexcept {
     if (this != &other) {
-      reset();
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+      symint_ = std::move(other.symint_);
+#endif
       copy_payload(other.data_);
       other.data_.kind = Kind::Int;
       other.data_.value.integer = 0;
     }
     return *this;
-  }
-
-  ~HeaderOnlyScalar() {
-    reset();
   }
 
   template <typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
@@ -175,17 +170,18 @@ class HeaderOnlyScalar {
   }
 
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
-  static HeaderOnlyScalar fromSymbolic(
-      Kind kind,
-      HeaderOnlySymbolicOpaque* owner) {
-    STD_TORCH_CHECK(
-        kind == Kind::SymInt || kind == Kind::SymFloat || kind == Kind::SymBool,
-        "Expected a symbolic Scalar kind");
-    STD_TORCH_CHECK(owner != nullptr, "Expected a non-null symbolic Scalar");
-    HeaderOnlyScalar result;
-    result.data_.kind = kind;
-    result.data_.value.symbolic = owner;
-    return result;
+  HeaderOnlyScalar(torch::stable::SymInt value) {
+    if (auto integer = value.maybe_as_int()) {
+      data_.value.integer = *integer;
+    } else {
+      symint_ = std::move(value);
+      data_.kind = Kind::SymInt;
+      data_.value.symint = symint_.raw_word();
+    }
+  }
+
+  torch::stable::SymInt toSymInt() const {
+    return isSymInt() ? symint_ : torch::stable::SymInt(toLong());
   }
 #endif
 
@@ -207,20 +203,12 @@ class HeaderOnlyScalar {
     return data_.kind == Kind::SymInt;
   }
 
-  bool isSymFloat() const {
-    return data_.kind == Kind::SymFloat;
-  }
-
-  bool isSymBool() const {
-    return data_.kind == Kind::SymBool;
-  }
-
   bool isSymbolic() const {
-    return isSymInt() || isSymFloat() || isSymBool();
+    return isSymInt();
   }
 
   bool isBoolean() const {
-    return data_.kind == Kind::Bool || isSymBool();
+    return data_.kind == Kind::Bool;
   }
 
   bool isIntegral(bool includeBool) const {
@@ -229,7 +217,7 @@ class HeaderOnlyScalar {
   }
 
   bool isFloatingPoint() const {
-    return data_.kind == Kind::Double || isSymFloat();
+    return data_.kind == Kind::Double;
   }
 
   bool isComplex() const {
@@ -249,10 +237,8 @@ class HeaderOnlyScalar {
       case Kind::UInt:
         return ScalarType::UInt64;
       case Kind::Double:
-      case Kind::SymFloat:
         return ScalarType::Double;
       case Kind::Bool:
-      case Kind::SymBool:
         return ScalarType::Bool;
       case Kind::Complex:
         return ScalarType::ComplexDouble;
@@ -302,16 +288,14 @@ class HeaderOnlyScalar {
     data_.value = data.value;
   }
 
-  void reset() noexcept {
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
-    if (isSymbolic()) {
-      if (torch_delete_symbolic_object(data_.value.symbolic) !=
-          AOTI_TORCH_SUCCESS) {
-        std::terminate();
-      }
-    }
+  // data_ borrows this owner's encoded word for dispatcher input boxing.
+  torch::stable::SymInt symint_;
 #endif
-  }
 };
+
+#if TORCH_FEATURE_VERSION < TORCH_VERSION_2_16_0
+} // namespace scalar_pre_2_16
+#endif
 
 HIDDEN_NAMESPACE_END(torch, headeronly)

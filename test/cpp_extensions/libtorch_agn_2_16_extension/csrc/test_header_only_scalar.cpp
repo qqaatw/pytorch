@@ -62,8 +62,12 @@ Scalar my_scalar_assign(Scalar source, Scalar destination, bool move) {
   return destination;
 }
 
-std::tuple<bool, bool, bool> my_scalar_symbolic_kind(Scalar value) {
-  return {value.isSymInt(), value.isSymFloat(), value.isSymBool()};
+torch::stable::SymInt my_scalar_as_symint(Scalar value) {
+  return value.toSymInt();
+}
+
+Scalar my_scalar_from_symint(torch::stable::SymInt value) {
+  return Scalar(std::move(value));
 }
 
 Scalar my_scalar_dispatch(Scalar value) {
@@ -85,7 +89,7 @@ bool my_scalar_borrowed(Scalar value) {
 
 Scalar my_scalar_transfer(Scalar value) {
   STD_TORCH_CHECK(value.isSymbolic(), "Expected a symbolic Scalar");
-  auto* original = value.data().value.symbolic;
+  const auto original = value.toSymInt().raw_word();
   bool rejects_borrow = false;
   try {
     auto invalid = torch::stable::detail::to<Scalar>(
@@ -94,8 +98,8 @@ Scalar my_scalar_transfer(Scalar value) {
     rejects_borrow = std::string(error.what()).find("borrowed") != std::string::npos;
   }
   STD_TORCH_CHECK(rejects_borrow, "Borrowed symbolic records must reject adoption");
-  STD_TORCH_CHECK(value.data().value.symbolic == original,
-                  "Rejected adoption must preserve the borrowed handle");
+  STD_TORCH_CHECK(value.data().value.symint == original,
+                  "Rejected adoption must preserve the borrowed word");
 
   std::array<StableIValue, 1> stack{torch::stable::detail::from(value)};
   STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
@@ -104,15 +108,15 @@ Scalar my_scalar_transfer(Scalar value) {
       stack.data(),
       TORCH_ABI_VERSION));
   auto* data = torch::stable::detail::to<HeaderOnlyScalarData*>(stack[0]);
-  // Keep the record alive to check that its handle can only be adopted once.
+  // Keep the record alive to check that its SymInt word can only be adopted once.
   auto storage = std::unique_ptr<HeaderOnlyScalarData, void (*)(const HeaderOnlyScalarData*)>(
       data, data->destroy);
   data->destroy = nullptr;
   Scalar adopted = torch::stable::detail::to<Scalar>(stack[0]);
-  STD_TORCH_CHECK(data->value.symbolic == nullptr, "Adoption must clear the record handle");
+  STD_TORCH_CHECK(data->value.symint == 0, "Adoption must clear the record word");
   Scalar copy = adopted;
-  STD_TORCH_CHECK(copy.data().value.symbolic == adopted.data().value.symbolic,
-                  "Scalar copies must retain the same symbolic handle");
+  STD_TORCH_CHECK(copy.data().value.symint == adopted.data().value.symint,
+                  "Scalar copies must retain the same SymInt word");
   adopted = Scalar();
 
   bool rejects_second = false;
@@ -215,7 +219,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(STABLE_LIB_NAME, m) {
   m.def("my_scalar_identity(Scalar value) -> Scalar");
   m.def("my_scalar_assign(Scalar source, Scalar destination, bool move) -> Scalar");
   m.def("my_scalar_copy_move(Scalar value) -> Scalar");
-  m.def("my_scalar_symbolic_kind(Scalar value) -> (bool, bool, bool)");
+  m.def("my_scalar_as_symint(Scalar value) -> SymInt");
+  m.def("my_scalar_from_symint(SymInt value) -> Scalar");
   m.def("my_scalar_dispatch(Scalar value) -> Scalar");
   m.def("my_scalar_borrowed(Scalar value) -> bool");
   m.def("my_scalar_transfer(Scalar value) -> Scalar");
@@ -239,7 +244,8 @@ STABLE_TORCH_LIBRARY_IMPL(STABLE_LIB_NAME, CompositeExplicitAutograd, m) {
   m.impl("my_scalar_identity", TORCH_BOX(&my_scalar_identity));
   m.impl("my_scalar_assign", TORCH_BOX(&my_scalar_assign));
   m.impl("my_scalar_copy_move", TORCH_BOX(&my_scalar_copy_move));
-  m.impl("my_scalar_symbolic_kind", TORCH_BOX(&my_scalar_symbolic_kind));
+  m.impl("my_scalar_as_symint", TORCH_BOX(&my_scalar_as_symint));
+  m.impl("my_scalar_from_symint", TORCH_BOX(&my_scalar_from_symint));
   m.impl("my_scalar_dispatch", TORCH_BOX(&my_scalar_dispatch));
   m.impl("my_scalar_borrowed", TORCH_BOX(&my_scalar_borrowed));
   m.impl("my_scalar_transfer", TORCH_BOX(&my_scalar_transfer));

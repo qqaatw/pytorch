@@ -773,16 +773,15 @@ struct ToImpl<torch::headeronly::HeaderOnlyScalar> {
             scalar->destroy(scalar);
           }
         });
-    if (data->kind >= Scalar::Kind::SymInt &&
-        data->kind <= Scalar::Kind::SymBool) {
+    if (data->kind == Scalar::Kind::SymInt) {
       STD_TORCH_CHECK(
           data->flags & HeaderOnlyScalarData::OwnsSymbolic,
           "Cannot adopt a borrowed symbolic Scalar");
       STD_TORCH_CHECK(
-          data->value.symbolic != nullptr,
+          data->value.symint != 0,
           "Symbolic Scalar ownership was already transferred");
-      auto* handle = std::exchange(data->value.symbolic, nullptr);
-      return Scalar::fromSymbolic(data->kind, handle);
+      return Scalar(
+          torch::stable::SymInt::reclaim(std::exchange(data->value.symint, 0)));
     }
     return Scalar::fromData(*data);
   }
@@ -1184,21 +1183,19 @@ struct ReturnFromImpl {
 template <>
 struct ReturnFromImpl<torch::headeronly::HeaderOnlyScalar> {
   // FromImpl borrows the input's record. ReturnFromImpl owns a separate record
-  // and retains symbolic handles so they remain valid after the kernel's result
-  // is destroyed.
+  // and retains symbolic integers so they remain valid after the kernel's
+  // result is destroyed.
   static StableIValue call(const torch::headeronly::HeaderOnlyScalar& value) {
     auto data = std::make_unique<HeaderOnlyScalarData>();
     data->kind = value.data().kind;
     data->value = value.data().value;
-    if (value.isSymbolic()) {
-      STABLE_TORCH_ERROR_CODE_CHECK(
-          torch_retain_symbolic_object(data->value.symbolic));
+    if (value.isSymInt()) {
+      data->value.symint = value.toSymInt().release();
       data->flags = HeaderOnlyScalarData::OwnsSymbolic;
     }
     data->destroy = [](const HeaderOnlyScalarData* scalar) {
       if (scalar->flags & HeaderOnlyScalarData::OwnsSymbolic) {
-        STABLE_TORCH_ERROR_CODE_CHECK(
-            torch_delete_symbolic_object(scalar->value.symbolic));
+        torch::stable::SymInt::reclaim(scalar->value.symint);
       }
       delete scalar;
     };

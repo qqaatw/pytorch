@@ -31,41 +31,32 @@
 #include <new>
 #include <type_traits>
 
-struct HeaderOnlySymbolicOpaque : c10::intrusive_ptr_target {
-  explicit HeaderOnlySymbolicOpaque(c10::IValue symbolic)
-      : value(std::move(symbolic)) {}
+// The stable conversion currently uses c10::SymInt's data_ word directly.
+// A representation change requires translation while preserving the stable ABI.
+static_assert(
+    sizeof(c10::SymInt) == sizeof(StableIValue) &&
+        alignof(c10::SymInt) == alignof(int64_t) &&
+        std::is_standard_layout_v<c10::SymInt>,
+    "Update the stable SymInt conversion when c10::SymInt's layout changes");
+static_assert(c10::SymInt::min_representable_int() == -(INT64_C(1) << 62));
 
-  HeaderOnlySymbolicOpaque(const HeaderOnlySymbolicOpaque&) = delete;
-  HeaderOnlySymbolicOpaque& operator=(const HeaderOnlySymbolicOpaque&) = delete;
-
-  c10::IValue value;
-};
-
-AOTITorchError torch_retain_symbolic_object(HeaderOnlySymbolicHandle symbolic) {
-  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
-      { c10::raw::intrusive_ptr::incref(symbolic); });
+// Transfers value's owned reference into the encoded word.
+static int64_t symint_to_word(c10::SymInt value) {
+  int64_t word;
+  std::memcpy(&word, &value, sizeof(word));
+  if (value.is_heap_allocated()) {
+    std::move(value).release();
+  }
+  return word;
 }
 
-AOTITorchError torch_delete_symbolic_object(HeaderOnlySymbolicHandle symbolic) {
-  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
-    if (symbolic != nullptr) {
-      c10::raw::intrusive_ptr::decref(symbolic);
-    }
-  });
-}
-
-AOTITorchError torch_delete_header_only_scalar_object(
-    const HeaderOnlyScalarData* scalar) {
-  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
-    if (scalar != nullptr &&
-        scalar->kind >= HeaderOnlyScalarData::Kind::SymInt &&
-        scalar->kind <= HeaderOnlyScalarData::Kind::SymBool &&
-        (scalar->flags & HeaderOnlyScalarData::OwnsSymbolic)) {
-      TORCH_ERROR_CODE_CHECK(
-          torch_delete_symbolic_object(scalar->value.symbolic));
-    }
-    delete scalar;
-  });
+// Turn a borrowed word into a temporary owner before calling into the node.
+static c10::SymInt copy_symint_from_word(int64_t word) {
+  auto value = c10::SymInt(c10::SymInt::UNCHECKED, word);
+  if (value.is_heap_allocated()) {
+    c10::raw::intrusive_ptr::incref(value.toSymNodeImplUnowned());
+  }
+  return value;
 }
 
 static void scalar_data_from_ivalue(
@@ -90,14 +81,9 @@ static void scalar_data_from_ivalue(
     const auto complex = value.toComplexDouble();
     data->value.complex = {complex.real(), complex.imag()};
   } else {
-    TORCH_CHECK(
-        value.isSymInt() || value.isSymFloat() || value.isSymBool(),
-        "Expected a numeric or symbolic Scalar");
-    data->kind = value.isSymInt() ? Kind::SymInt
-        : value.isSymFloat()      ? Kind::SymFloat
-                                  : Kind::SymBool;
-    data->value.symbolic =
-        c10::make_intrusive<HeaderOnlySymbolicOpaque>(value).release();
+    TORCH_CHECK(value.isSymInt(), "Expected a concrete Scalar or SymInt");
+    data->kind = Kind::SymInt;
+    data->value.symint = symint_to_word(value.toSymInt());
     data->flags = HeaderOnlyScalarData::OwnsSymbolic;
   }
 }
@@ -106,8 +92,14 @@ static void scalar_data_from_ivalue(
 // element addresses stable without allocating an object for each Scalar.
 class ScalarInputArena {
  public:
+  ScalarInputArena() = default;
+  ScalarInputArena(const ScalarInputArena&) = delete;
+  ScalarInputArena& operator=(const ScalarInputArena&) = delete;
+  ScalarInputArena(ScalarInputArena&&) = delete;
+  ScalarInputArena& operator=(ScalarInputArena&&) = delete;
+
   HeaderOnlyScalarData* add(const c10::IValue& value) {
-    HeaderOnlyScalarData* data;
+    HeaderOnlyScalarData* data = nullptr;
     if (size_ < kBlockSize) {
       data = new (&inline_[size_]) HeaderOnlyScalarData{};
     } else {
@@ -128,12 +120,8 @@ class ScalarInputArena {
           ? *std::launder(reinterpret_cast<HeaderOnlyScalarData*>(&inline_[i]))
           : (*overflow_[(i - kBlockSize) / kBlockSize])
                 [(i - kBlockSize) % kBlockSize];
-      if (data.kind >= HeaderOnlyScalarData::Kind::SymInt &&
-          data.kind <= HeaderOnlyScalarData::Kind::SymBool &&
-          (data.flags & HeaderOnlyScalarData::OwnsSymbolic) &&
-          data.value.symbolic != nullptr) {
-        TORCH_ERROR_CODE_CHECK(
-            torch_delete_symbolic_object(data.value.symbolic));
+      if (data.kind == HeaderOnlyScalarData::Kind::SymInt) {
+        c10::SymInt(c10::SymInt::UNCHECKED, data.value.symint);
       }
     }
   }
@@ -144,7 +132,7 @@ class ScalarInputArena {
   using Storage = std::aligned_storage_t<
       sizeof(HeaderOnlyScalarData),
       alignof(HeaderOnlyScalarData)>;
-  std::array<Storage, kBlockSize> inline_;
+  std::array<Storage, kBlockSize> inline_{};
   std::vector<std::unique_ptr<Block>> overflow_;
   size_t size_ = 0;
 };
@@ -164,32 +152,9 @@ static c10::IValue scalar_data_to_ivalue(const HeaderOnlyScalarData* data) {
       return c10::IValue(c10::complex<double>(
           data->value.complex.real, data->value.complex.imag));
     case Kind::SymInt:
-    case Kind::SymFloat:
-    case Kind::SymBool:
-      TORCH_CHECK(
-          data->value.symbolic != nullptr, "Expected a symbolic object");
-      return data->value.symbolic->value;
+      return c10::IValue(copy_symint_from_word(data->value.symint));
   }
   TORCH_CHECK(false, "Unknown Scalar kind");
-}
-
-// The stable conversion currently uses c10::SymInt's data_ word directly.
-// A representation change requires translation while preserving the stable ABI.
-static_assert(
-    sizeof(c10::SymInt) == sizeof(StableIValue) &&
-        alignof(c10::SymInt) == alignof(int64_t) &&
-        std::is_standard_layout_v<c10::SymInt>,
-    "Update the stable SymInt conversion when c10::SymInt's layout changes");
-static_assert(c10::SymInt::min_representable_int() == -(INT64_C(1) << 62));
-
-// Transfers value's owned reference into the encoded word.
-static int64_t symint_to_word(c10::SymInt value) {
-  int64_t word;
-  std::memcpy(&word, &value, sizeof(word));
-  if (value.is_heap_allocated()) {
-    std::move(value).release();
-  }
-  return word;
 }
 
 static void check_target_version(
@@ -291,7 +256,10 @@ static StableIValue from_ivalue(
       auto data = std::make_unique<HeaderOnlyScalarData>();
       scalar_data_from_ivalue(ivalue, *data);
       data->destroy = [](const HeaderOnlyScalarData* scalar) {
-        TORCH_ERROR_CODE_CHECK(torch_delete_header_only_scalar_object(scalar));
+        if (scalar->kind == HeaderOnlyScalarData::Kind::SymInt) {
+          c10::SymInt(c10::SymInt::UNCHECKED, scalar->value.symint);
+        }
+        delete scalar;
       };
       return torch::stable::detail::_from(
           data.release(), extension_build_version);
@@ -1545,15 +1513,6 @@ AOTITorchError torch_delete_stable_ivalue(StableIValue* value) {
 AOTITorchError torch_symint_from_int(int64_t value, int64_t* ret_word) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
       { *ret_word = symint_to_word(c10::SymInt(value)); });
-}
-
-// Turn a borrowed word into a temporary owner before calling into the node.
-static c10::SymInt copy_symint_from_word(int64_t word) {
-  auto value = c10::SymInt(c10::SymInt::UNCHECKED, word);
-  if (value.is_heap_allocated()) {
-    c10::raw::intrusive_ptr::incref(value.toSymNodeImplUnowned());
-  }
-  return value;
 }
 
 AOTITorchError torch_symint_guard_int(

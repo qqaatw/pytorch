@@ -2141,64 +2141,87 @@ for warning in w:
     @skipIfTorchVersionLessThan(2, 16)
     @onlyCPU
     @parametrize("move", [False, True])
-    @parametrize("source_kind", ["int", "float", "bool", "numeric"])
-    @parametrize("destination_kind", ["int", "float", "bool", "numeric"])
-    def test_scalar_assignment(self, device, move, source_kind, destination_kind):
+    @parametrize("symbolic_source", [False, True])
+    @parametrize("symbolic_destination", [False, True])
+    def test_scalar_assignment(
+        self, device, move, symbolic_source, symbolic_destination
+    ):
         import libtorch_agn_2_16 as libtorch_agnostic
 
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
         env = ShapeEnv()
-        source = (
-            7
-            if source_kind == "numeric"
-            else getattr(env, f"create_unbacked_sym{source_kind}")()
-        )
-        destination = (
-            3
-            if destination_kind == "numeric"
-            else getattr(env, f"create_unbacked_sym{destination_kind}")()
-        )
+        source = env.create_unbacked_symint() if symbolic_source else 7
+        destination = env.create_unbacked_symint() if symbolic_destination else 3
         result = libtorch_agnostic.ops.my_scalar_assign(source, destination, move)
         self.assertIs(type(result), type(source))
-        if source_kind == "numeric":
-            self.assertEqual(result, source)
-        else:
+        if symbolic_source:
             self.assertEqual(result.node.expr, source.node.expr)
+        else:
+            self.assertEqual(result, source)
         self.assertEqual(env.guards, [])
 
     @skipIfTorchVersionLessThan(2, 16)
     @onlyCPU
-    @parametrize("kind", ["int", "float", "bool"])
-    @parametrize("op_name", ["identity", "copy_move", "dispatch", "optional"])
-    def test_scalar_symbolic_roundtrip(self, device, kind, op_name):
+    @parametrize("value", [0, -(2**63)])
+    def test_scalar_concrete_symint(self, device, value):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        ops = libtorch_agnostic.ops
+        self.assertEqual(ops.my_scalar_from_symint(value), value)
+        self.assertEqual(ops.my_scalar_as_symint(value), value)
+
+    @skipIfTorchVersionLessThan(2, 16)
+    @onlyCPU
+    @parametrize("kind", ["float", "bool"])
+    def test_scalar_unsupported_symbolic(self, device, kind):
         import libtorch_agn_2_16 as libtorch_agnostic
 
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
-        ops = libtorch_agnostic.ops
         env = ShapeEnv()
         value = getattr(env, f"create_unbacked_sym{kind}")()
+        with self.assertRaisesRegex(RuntimeError, "concrete Scalar or SymInt"):
+            libtorch_agnostic.ops.my_scalar_identity(value)
+        self.assertEqual(env.guards, [])
+
+    @skipIfTorchVersionLessThan(2, 16)
+    @onlyCPU
+    @parametrize(
+        "op_name",
+        ["identity", "copy_move", "dispatch", "optional", "from_symint", "as_symint"],
+    )
+    @parametrize("backed", [False, True])
+    def test_scalar_symbolic_roundtrip(self, device, op_name, backed):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        from torch._dynamo.source import LocalSource
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        ops = libtorch_agnostic.ops
+        env = ShapeEnv()
+        if backed:
+            source = LocalSource("size")
+            expr = env.create_symbol(7, source)
+            value = env.create_symintnode(expr, hint=7, source=source)
+        else:
+            value = env.create_unbacked_symint()
+        guards = list(env.guards)
         result = getattr(ops, f"my_scalar_{op_name}")(value)
         self.assertIs(type(result), type(value))
         self.assertEqual(result.node.expr, value.node.expr)
-        self.assertEqual(env.guards, [])
+        self.assertEqual(env.guards, guards)
 
     @skipIfTorchVersionLessThan(2, 16)
     @onlyCPU
-    @parametrize("kind", ["int", "float", "bool"])
-    def test_scalar_symbolic_ownership(self, device, kind):
+    def test_scalar_symbolic_ownership(self, device):
         import libtorch_agn_2_16 as libtorch_agnostic
 
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
         ops = libtorch_agnostic.ops
         env = ShapeEnv()
-        value = getattr(env, f"create_unbacked_sym{kind}")()
-        self.assertEqual(
-            ops.my_scalar_symbolic_kind(value),
-            tuple(kind == name for name in ("int", "float", "bool")),
-        )
+        value = env.create_unbacked_symint()
         self.assertTrue(ops.my_scalar_borrowed(value))
         result = ops.my_scalar_transfer(value)
         self.assertIs(type(result), type(value))
@@ -2207,15 +2230,14 @@ for warning in w:
 
     @skipIfTorchVersionLessThan(2, 16)
     @onlyCPU
-    @parametrize("kind", ["int", "float", "bool"])
-    def test_scalar_symbolic_errors(self, device, kind):
+    def test_scalar_symbolic_errors(self, device):
         import libtorch_agn_2_16 as libtorch_agnostic
 
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
         ops = libtorch_agnostic.ops
         env = ShapeEnv()
-        value = getattr(env, f"create_unbacked_sym{kind}")()
+        value = env.create_unbacked_symint()
         with self.assertRaisesRegex(RuntimeError, "test scalar failure"):
             ops.my_scalar_throw(value)
         with self.assertRaisesRegex(RuntimeError, "cannot be converted to concrete"):
@@ -2226,22 +2248,21 @@ for warning in w:
 
     @skipIfTorchVersionLessThan(2, 16)
     @onlyCPU
-    @parametrize("kind", ["int", "float", "bool"])
     @parametrize("repeat", [0, 1, 9])
-    def test_scalar_symbolic_list(self, device, kind, repeat):
+    def test_scalar_symbolic_list(self, device, repeat):
         import libtorch_agn_2_16 as libtorch_agnostic
 
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
         ops = libtorch_agnostic.ops
         env = ShapeEnv()
-        value = getattr(env, f"create_unbacked_sym{kind}")()
+        value = env.create_unbacked_symint()
         values = [value, 3, value, 1.25] * repeat
         result = ops.my_scalar_list(values)
         self.assertEqual(len(result), len(values))
         for actual, expected in zip(result, values):
             self.assertIs(type(actual), type(expected))
-            if isinstance(expected, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+            if isinstance(expected, torch.SymInt):
                 self.assertEqual(actual.node.expr, expected.node.expr)
             else:
                 self.assertEqual(actual, expected)
