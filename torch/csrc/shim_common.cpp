@@ -17,6 +17,7 @@
 #include <ATen/ops/from_blob.h>
 #endif // AT_PER_OPERATOR_HEADERS
 #include <ATen/Parallel.h>
+#include <c10/util/intrusive_ptr.h>
 #include <c10/util/irange.h>
 #include <c10/util/python_stub.h>
 #include <torch/csrc/PyObjectConversion.h>
@@ -117,6 +118,47 @@ torch_delete_list(StableListHandle list_handle) {
         list_handle_to_list_pointer(list_handle);
     delete list_ptr;
   });
+}
+
+struct alignas(8) StableScalarRecordOpaque final : c10::intrusive_ptr_target {
+  explicit StableScalarRecordOpaque(StableScalarValue value) : value(value) {}
+
+  StableScalarRecordOpaque(const StableScalarRecordOpaque&) = delete;
+  StableScalarRecordOpaque& operator=(const StableScalarRecordOpaque&) = delete;
+  StableScalarRecordOpaque(StableScalarRecordOpaque&&) = delete;
+  StableScalarRecordOpaque& operator=(StableScalarRecordOpaque&&) = delete;
+
+  ~StableScalarRecordOpaque() override {
+    if (value.kind == StableScalarValue::Kind::SymInt) {
+      c10::SymInt(c10::SymInt::UNCHECKED, c10::bit_cast<int64_t>(value.bits));
+    }
+  }
+
+  StableScalarValue value;
+};
+
+AOTITorchError torch_new_scalar_record(
+    const StableScalarValue* value,
+    StableScalarRecordHandle* ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(
+        value->kind <= StableScalarValue::Kind::SymInt, "Invalid Scalar kind");
+    *ret = c10::make_intrusive<StableScalarRecordOpaque>(*value).release();
+  });
+}
+
+void torch_retain_scalar_record(StableScalarRecordHandle record) noexcept {
+  c10::raw::intrusive_ptr::incref(record);
+}
+
+void torch_release_scalar_record(StableScalarRecordHandle record) noexcept {
+  c10::raw::intrusive_ptr::decref(record);
+}
+
+void torch_read_scalar_record(
+    StableScalarRecordHandle record,
+    StableScalarValue* ret) noexcept {
+  *ret = record->value;
 }
 
 using torch::headeronly::HeaderOnlyScalar;

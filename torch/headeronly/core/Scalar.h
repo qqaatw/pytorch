@@ -6,40 +6,15 @@
 #include <torch/headeronly/util/TypeCast.h>
 #include <torch/headeronly/util/bit_cast.h>
 
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
 #include <utility>
 
-// Fixed-layout payload shared across the extension/runtime boundary. Reference
-// counting and destruction run in the module that allocated the record.
-struct alignas(8) HeaderOnlyScalarData {
-  enum class Kind : uint32_t { Int, UInt, Double, Bool, Complex, SymInt };
-  Kind kind;
-  union {
-    int64_t integer;
-    uint64_t unsigned_integer;
-    double floating;
-    struct {
-      double real;
-      double imag;
-    } complex;
-    int64_t symint;
-  } value;
-  void (*retain)(HeaderOnlyScalarData*) noexcept;
-  void (*release)(HeaderOnlyScalarData*) noexcept;
-};
-static_assert(std::is_standard_layout_v<HeaderOnlyScalarData>);
-static_assert(alignof(HeaderOnlyScalarData) >= 8);
-static_assert(sizeof(uintptr_t) <= sizeof(uint64_t));
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly)
-
-#if TORCH_FEATURE_VERSION < TORCH_VERSION_2_16_0
-inline namespace scalar_pre_2_16 {
-#endif
 
 /// Scalar for stable ABI extensions. Signed 61-bit integers, booleans and
 /// finite doubles exactly representable as float are stored inline. Other
@@ -49,16 +24,16 @@ inline namespace scalar_pre_2_16 {
 /// Copying shares ownership. Moving transfers ownership and leaves integer
 /// zero. Boxing an lvalue gives the receiver its own reference; boxing an
 /// rvalue transfers the reference. Unbox each owning stack word once.
-/// Symbolic integers and dispatcher conversions require PyTorch 2.16+.
+/// Available for targets 2.16+ with the Scalar record shims in LibTorch.
 class HeaderOnlyScalar {
  public:
-  using Kind = HeaderOnlyScalarData::Kind;
+  using Kind = StableScalarValue::Kind;
   HeaderOnlyScalar() = default;
 
   HeaderOnlyScalar(const HeaderOnlyScalar& other) noexcept
       : word_(other.word_) {
-    if (isHeap()) {
-      record()->retain(record());
+    if (is_heap_allocated()) {
+      torch_retain_scalar_record(record());
     }
   }
 
@@ -78,19 +53,22 @@ class HeaderOnlyScalar {
   }
 
   ~HeaderOnlyScalar() {
-    if (isHeap()) {
-      record()->release(record());
+    if (is_heap_allocated()) {
+      torch_release_scalar_record(record());
     }
   }
 
-  template <typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+  template <typename T, std::enable_if_t<std::is_same_v<T, bool>, int> = 0>
+  HeaderOnlyScalar(T value) : word_((uint64_t(value) << 3) | kBool) {}
+
+  template <
+      typename T,
+      std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<T, bool>, int> =
+          0>
   HeaderOnlyScalar(T value) {
-    if constexpr (std::is_same_v<T, bool>) {
-      word_ = (uint64_t(value) << 3) | kBool;
-      return;
-    } else if constexpr (std::is_unsigned_v<T>) {
+    if constexpr (std::is_unsigned_v<T>) {
       if (value > uint64_t(std::numeric_limits<int64_t>::max())) {
-        newRecord(Kind::UInt)->value.unsigned_integer = value;
+        new_record({Kind::UInt, static_cast<uint64_t>(value), 0});
         return;
       }
     }
@@ -98,7 +76,7 @@ class HeaderOnlyScalar {
     if (i >= -(INT64_C(1) << 60) && i < (INT64_C(1) << 60)) {
       word_ = static_cast<uint64_t>(i) << 3;
     } else {
-      newRecord(Kind::Int)->value.integer = i;
+      new_record({Kind::Int, static_cast<uint64_t>(i), 0});
     }
   }
 
@@ -112,7 +90,7 @@ class HeaderOnlyScalar {
         return;
       }
     }
-    newRecord(Kind::Double)->value.floating = value;
+    new_record({Kind::Double, bit_cast<uint64_t>(value), 0});
   }
 
 #define HEADER_ONLY_SCALAR_FLOAT_CTOR(type, name) \
@@ -126,29 +104,30 @@ class HeaderOnlyScalar {
 
   template <typename T>
   HeaderOnlyScalar(c10::complex<T> value) {
-    newRecord(Kind::Complex)->value.complex = {
-        static_cast<double>(value.real()), static_cast<double>(value.imag())};
+    new_record(
+        {Kind::Complex,
+         bit_cast<uint64_t>(static_cast<double>(value.real())),
+         bit_cast<uint64_t>(static_cast<double>(value.imag()))});
   }
 
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
   HeaderOnlyScalar(torch::stable::SymInt value) {
     if (const auto i = value.maybe_as_int()) {
       *this = HeaderOnlyScalar(*i);
     } else {
-      auto* data = newRecord(Kind::SymInt);
-      data->value.symint = value.release();
+      new_record({Kind::SymInt, static_cast<uint64_t>(value.raw_word()), 0});
+      (void)value.release();
     }
   }
 
   torch::stable::SymInt toSymInt() const {
-    if (!isSymInt()) {
-      return torch::stable::SymInt(toLong());
+    const auto data = readValue();
+    if (data.kind != Kind::SymInt) {
+      return torch::stable::SymInt(convert<int64_t>(data));
     }
-    const auto word = record()->value.symint;
+    const auto word = bit_cast<int64_t>(data.bits);
     STABLE_TORCH_ERROR_CODE_CHECK(torch_incref_symint(word));
     return torch::stable::SymInt::reclaim(word);
   }
-#endif
 
   /// Transfers this word's reference to the caller and leaves integer zero.
   [[nodiscard]] uint64_t release() noexcept {
@@ -163,18 +142,7 @@ class HeaderOnlyScalar {
   }
 
   Kind kind() const {
-    switch (word_ & kMask) {
-      case kInt:
-        return Kind::Int;
-      case kDouble:
-        return Kind::Double;
-      case kBool:
-        return Kind::Bool;
-      case kHeap:
-        return record()->kind;
-      default:
-        STD_TORCH_CHECK(false, "Invalid Scalar tag");
-    }
+    return readValue().kind;
   }
 
   bool isSymInt() const {
@@ -187,8 +155,9 @@ class HeaderOnlyScalar {
     return kind() == Kind::Bool;
   }
   bool isIntegral(bool includeBool) const {
-    return kind() == Kind::Int || kind() == Kind::UInt || isSymInt() ||
-        (includeBool && isBoolean());
+    const auto k = kind();
+    return k == Kind::Int || k == Kind::UInt || k == Kind::SymInt ||
+        (includeBool && k == Kind::Bool);
   }
   bool isFloatingPoint() const {
     return kind() == Kind::Double;
@@ -197,7 +166,9 @@ class HeaderOnlyScalar {
     return kind() == Kind::Complex;
   }
   bool isUnsigned() const {
-    return kind() == Kind::UInt || (kind() == Kind::Int && toLong() >= 0);
+    const auto data = readValue();
+    return data.kind == Kind::UInt ||
+        (data.kind == Kind::Int && bit_cast<int64_t>(data.bits) >= 0);
   }
 
   ScalarType type() const {
@@ -219,31 +190,7 @@ class HeaderOnlyScalar {
 
   template <typename T>
   T to() const {
-    switch (kind()) {
-      case Kind::Int: {
-        const auto i =
-            isHeap() ? record()->value.integer : bit_cast<int64_t>(word_) / 8;
-        return unsafe_wrapping_convert<T>(i, "Scalar");
-      }
-      case Kind::UInt:
-        return checked_convert<T>(record()->value.unsigned_integer, "Scalar");
-      case Kind::Double: {
-        const double d = isHeap()
-            ? record()->value.floating
-            : bit_cast<float>(static_cast<uint32_t>(word_ >> 3));
-        return checked_convert<T>(d, "Scalar");
-      }
-      case Kind::Bool:
-        return checked_convert<T>(static_cast<bool>(word_ >> 3), "Scalar");
-      case Kind::Complex: {
-        const auto z = record()->value.complex;
-        return checked_convert<T>(
-            c10::complex<double>(z.real, z.imag), "Scalar");
-      }
-      default:
-        STD_TORCH_CHECK(
-            false, "Symbolic Scalars cannot be converted to concrete values");
-    }
+    return convert<T>(readValue());
   }
 
 #define HEADER_ONLY_SCALAR_ACCESSOR(type, name) \
@@ -264,48 +211,70 @@ class HeaderOnlyScalar {
                             kHeap = 4;
   uint64_t word_ = 0;
 
-  bool isHeap() const noexcept {
+  bool is_heap_allocated() const noexcept {
     return (word_ & kMask) == kHeap;
   }
 
-  HeaderOnlyScalarData* record() const noexcept {
+  StableScalarRecordHandle record() const noexcept {
     // Removing the tag recovers the address originally converted to uintptr_t.
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
-    return reinterpret_cast<HeaderOnlyScalarData*>(
+    return reinterpret_cast<StableScalarRecordHandle>(
         static_cast<uintptr_t>(word_ & ~kMask));
   }
 
-  struct Record : HeaderOnlyScalarData {
-    std::atomic<size_t> refs{1};
-  };
+  void new_record(StableScalarValue value) {
+    StableScalarRecordHandle handle = nullptr;
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_new_scalar_record(&value, &handle));
+    word_ = reinterpret_cast<uintptr_t>(handle) | kHeap;
+  }
 
-  HeaderOnlyScalarData* newRecord(Kind kind) {
-    auto* data = new Record{};
-    data->kind = kind;
-    data->retain = [](HeaderOnlyScalarData* p) noexcept {
-      static_cast<Record*>(p)->refs.fetch_add(1, std::memory_order_relaxed);
-    };
-    data->release = [](HeaderOnlyScalarData* p) noexcept {
-      auto* r = static_cast<Record*>(p);
-      if (r->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
-        if (r->kind == Kind::SymInt) {
-          torch::stable::SymInt::reclaim(r->value.symint);
-        }
-#endif
-        delete r;
+  StableScalarValue readValue() const {
+    switch (word_ & kMask) {
+      case kInt:
+        return {
+            Kind::Int, static_cast<uint64_t>(bit_cast<int64_t>(word_) / 8), 0};
+      case kDouble: {
+        const double d = bit_cast<float>(static_cast<uint32_t>(word_ >> 3));
+        return {Kind::Double, bit_cast<uint64_t>(d), 0};
       }
-    };
-    word_ =
-        reinterpret_cast<uintptr_t>(static_cast<HeaderOnlyScalarData*>(data)) |
-        kHeap;
-    return data;
+      case kBool:
+        return {Kind::Bool, word_ >> 3, 0};
+      case kHeap: {
+        StableScalarValue value{};
+        torch_read_scalar_record(record(), &value);
+        return value;
+      }
+      default:
+        STD_TORCH_CHECK(false, "Invalid Scalar tag");
+    }
+  }
+
+  template <typename T>
+  static T convert(const StableScalarValue& data) {
+    switch (data.kind) {
+      case Kind::Int:
+        return unsafe_wrapping_convert<T>(
+            bit_cast<int64_t>(data.bits), "Scalar");
+      case Kind::UInt:
+        return checked_convert<T>(data.bits, "Scalar");
+      case Kind::Double:
+        return checked_convert<T>(bit_cast<double>(data.bits), "Scalar");
+      case Kind::Bool:
+        return checked_convert<T>(static_cast<bool>(data.bits), "Scalar");
+      case Kind::Complex:
+        return checked_convert<T>(
+            c10::complex<double>(
+                bit_cast<double>(data.bits), bit_cast<double>(data.imag_bits)),
+            "Scalar");
+      default:
+        STD_TORCH_CHECK(
+            false, "Symbolic Scalars cannot be converted to concrete values");
+    }
   }
 };
+static_assert(sizeof(uintptr_t) <= sizeof(uint64_t));
 static_assert(sizeof(HeaderOnlyScalar) == sizeof(uint64_t));
 
-#if TORCH_FEATURE_VERSION < TORCH_VERSION_2_16_0
-} // namespace scalar_pre_2_16
-#endif
-
 HIDDEN_NAMESPACE_END(torch, headeronly)
+
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0

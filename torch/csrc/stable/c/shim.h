@@ -718,6 +718,45 @@ AOTI_TORCH_EXPORT AOTITorchError torch_incref_symint(int64_t word);
 // Releases one owned reference; no-op for inline integers.
 AOTI_TORCH_EXPORT AOTITorchError torch_decref_symint(int64_t word);
 
+struct StableScalarRecordOpaque;
+using StableScalarRecordHandle = StableScalarRecordOpaque*;
+
+// Transfer format for Scalar values. bits holds the integer, double, or
+// stable SymInt word's bit pattern. For complex values it holds the real
+// double's bits and imag_bits holds the imaginary double's bits. Bool uses
+// 0 or 1. Set imag_bits to zero for all other kinds.
+struct StableScalarValue {
+  enum class Kind : uint32_t {
+    Int = 0,
+    UInt = 1,
+    Double = 2,
+    Bool = 3,
+    Complex = 4,
+    SymInt = 5
+  };
+  Kind kind;
+  uint64_t bits;
+  uint64_t imag_bits;
+};
+
+// Returns one owning, 8-byte-aligned handle. A SymInt input transfers its
+// reference on success only. The value buffer belongs to the caller.
+AOTI_TORCH_EXPORT AOTITorchError torch_new_scalar_record(
+    const StableScalarValue* value,
+    StableScalarRecordHandle* ret);
+
+// Acquires or releases one reference to a live record without allocating.
+AOTI_TORCH_EXPORT void torch_retain_scalar_record(
+    StableScalarRecordHandle record) noexcept;
+AOTI_TORCH_EXPORT void torch_release_scalar_record(
+    StableScalarRecordHandle record) noexcept;
+
+// Borrows the record and copies its value to the caller. A returned SymInt
+// word is borrowed and remains valid while the caller holds the record.
+AOTI_TORCH_EXPORT void torch_read_scalar_record(
+    StableScalarRecordHandle record,
+    StableScalarValue* ret) noexcept;
+
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
 #ifdef __cplusplus
