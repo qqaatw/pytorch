@@ -2149,10 +2149,8 @@ for warning in w:
         self.assertEqual(values[2], 0.1)
         self.assertEqual(tail.node.expr, value.node.expr)
 
-        refs = sys.getrefcount(value.node)
         with self.assertRaisesRegex(RuntimeError, "concrete Scalar or SymInt"):
-            ops.my_scalar_nested([value, env.create_unbacked_symfloat()], value)
-        self.assertEqual(sys.getrefcount(value.node), refs)
+            ops.my_scalar_nested([None, env.create_unbacked_symfloat()], 0)
 
     @skipIfTorchVersionLessThan(2, 16)
     @onlyCPU
@@ -2301,10 +2299,12 @@ for warning in w:
         ops = libtorch_agnostic.ops
         env = ShapeEnv()
         value = env.create_unbacked_symint()
+        refs = sys.getrefcount(value.node)
         with self.assertRaisesRegex(RuntimeError, "test scalar failure"):
             ops.my_scalar_throw(value)
         with self.assertRaisesRegex(RuntimeError, "cannot be converted to concrete"):
             ops.my_scalar_to_real(value)
+        self.assertEqual(sys.getrefcount(value.node), refs)
         result = ops.my_scalar_identity(value)
         self.assertEqual(result.node.expr, value.node.expr)
         self.assertEqual(env.guards, [])

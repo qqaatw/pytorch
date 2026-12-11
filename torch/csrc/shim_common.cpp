@@ -203,56 +203,6 @@ static c10::IValue scalar_to_ivalue(const HeaderOnlyScalar& scalar) {
   TORCH_CHECK(false, "Unknown Scalar kind");
 }
 
-// Unwind only the words that have not yet been consumed.
-static void discard_boxed(
-    const c10::TypePtr& type,
-    StableIValue word,
-    uint64_t target_version) {
-  if (word == 0) {
-    return;
-  }
-  switch (type->kind()) {
-    case c10::TypeKind::TensorType:
-      torch::stable::detail::discard_boxed<torch::stable::Tensor>(word);
-      break;
-    case c10::TypeKind::GeneratorType:
-      torch::stable::detail::discard_boxed<torch::stable::Generator>(word);
-      break;
-    case c10::TypeKind::StringType:
-      torch::stable::detail::discard_boxed<std::string>(word);
-      break;
-    case c10::TypeKind::SymIntType:
-      if (target_version >= TORCH_VERSION_2_16_0) {
-        torch::stable::detail::discard_boxed<torch::stable::SymInt>(word);
-      }
-      break;
-    case c10::TypeKind::NumberType:
-      HeaderOnlyScalar::reclaim(word);
-      break;
-    case c10::TypeKind::ListType: {
-      const auto elem_type = type->castRaw<c10::ListType>()->getElementType();
-      std::unique_ptr<std::vector<StableIValue>> list(
-          list_handle_to_list_pointer(
-              torch::stable::detail::to<StableListHandle>(word)));
-      for (auto elem : *list) {
-        discard_boxed(elem_type, elem, target_version);
-      }
-      break;
-    }
-    case c10::TypeKind::OptionalType: {
-      std::unique_ptr<StableIValue> elem(
-          torch::stable::detail::to<StableIValue*>(word));
-      discard_boxed(
-          type->castRaw<c10::OptionalType>()->getElementType(),
-          *elem,
-          target_version);
-      break;
-    }
-    default:
-      break;
-  }
-}
-
 static StableIValue from_ivalue(
     const c10::TypePtr& type,
     const c10::IValue& ivalue,
@@ -330,33 +280,27 @@ static StableIValue from_ivalue(
         return torch::stable::detail::_from(
             std::nullopt, extension_build_version);
       }
-      auto data = std::make_unique<StableIValue>();
-      *data = from_ivalue(
+      const StableIValue value = from_ivalue(
           inner_type,
           ivalue,
           extension_build_version,
           extension_target_version);
-      return torch::stable::detail::_from(
-          data.release(), extension_build_version);
+      StableIValue* sivp = nullptr;
+      TORCH_ERROR_CODE_CHECK(torch_new_stable_ivalue(&sivp));
+      *sivp = value;
+      return torch::stable::detail::_from(sivp, extension_build_version);
     }
     case c10::TypeKind::ListType: {
       auto inner_type = type->castRaw<c10::ListType>()->getElementType();
       auto ivalue_list = ivalue.toList();
       auto stableivalue_list = std::make_unique<std::vector<StableIValue>>();
       stableivalue_list->reserve(ivalue_list.size());
-      try {
-        for (const auto& elem : ivalue_list) {
-          stableivalue_list->emplace_back(from_ivalue(
-              inner_type,
-              elem,
-              extension_build_version,
-              extension_target_version));
-        }
-      } catch (...) {
-        for (auto word : *stableivalue_list) {
-          discard_boxed(inner_type, word, extension_target_version);
-        }
-        throw;
+      for (const auto& elem : ivalue_list) {
+        stableivalue_list->emplace_back(from_ivalue(
+            inner_type,
+            elem,
+            extension_build_version,
+            extension_target_version));
       }
       return torch::stable::detail::_from(
           list_pointer_to_list_handle(stableivalue_list.release()),
@@ -475,37 +419,30 @@ static c10::IValue to_ivalue(
           torch::stable::detail::_from(std::nullopt, extension_build_version)) {
         return c10::IValue();
       }
-      std::unique_ptr<StableIValue> sivp(
-          torch::stable::detail::_to<StableIValue*>(
-              stable_ivalue, extension_build_version));
-      return to_ivalue(
+      StableIValue* sivp = torch::stable::detail::_to<StableIValue*>(
+          stable_ivalue, extension_build_version);
+      auto ival = to_ivalue(
           inner_type, *sivp, extension_build_version, extension_target_version);
+      TORCH_ERROR_CODE_CHECK(torch_delete_stable_ivalue(sivp));
+      return ival;
     }
     case c10::TypeKind::ListType: {
       auto inner_type = type->castRaw<c10::ListType>()->getElementType();
       auto list_handle = torch::stable::detail::_to<StableListHandle>(
           stable_ivalue, extension_build_version);
-      std::unique_ptr<std::vector<StableIValue>> words(
-          list_handle_to_list_pointer(list_handle));
-      size_t consumed = 0;
-      try {
-        auto values = c10::impl::GenericList(inner_type);
-        values.reserve(words->size());
-        while (consumed < words->size()) {
-          values.emplace_back(to_ivalue(
-              inner_type,
-              (*words)[consumed++],
-              extension_build_version,
-              extension_target_version));
-        }
-        return values;
-      } catch (...) {
-        for (; consumed < words->size(); ++consumed) {
-          discard_boxed(
-              inner_type, (*words)[consumed], extension_target_version);
-        }
-        throw;
+      std::vector<StableIValue>* stableivalue_list =
+          list_handle_to_list_pointer(list_handle);
+      auto ivalue_list = c10::impl::GenericList(inner_type);
+      ivalue_list.reserve(stableivalue_list->size());
+      for (const auto& elem : *stableivalue_list) {
+        ivalue_list.emplace_back(to_ivalue(
+            inner_type,
+            elem,
+            extension_build_version,
+            extension_target_version));
       }
+      TORCH_ERROR_CODE_CHECK(torch_delete_list(list_handle));
+      return ivalue_list;
     }
     case c10::TypeKind::StringType: {
       return c10::IValue(torch::stable::detail::_to<std::string>(
@@ -530,53 +467,6 @@ static c10::IValue to_ivalue(
   }
 }
 
-static void box_stack(
-    const std::vector<c10::Argument>& arguments,
-    torch::jit::Stack& values,
-    StableIValue* words,
-    uint64_t build_version,
-    uint64_t target_version) {
-  size_t first = arguments.size();
-  try {
-    while (first > 0) {
-      words[first - 1] = from_ivalue(
-          arguments[first - 1].real_type(),
-          torch::jit::pop(values),
-          build_version,
-          target_version);
-      --first;
-    }
-  } catch (...) {
-    for (; first < arguments.size(); ++first) {
-      discard_boxed(arguments[first].real_type(), words[first], target_version);
-    }
-    throw;
-  }
-}
-
-static void unbox_stack(
-    const std::vector<c10::Argument>& arguments,
-    const StableIValue* words,
-    torch::jit::Stack& values,
-    uint64_t build_version,
-    uint64_t target_version) {
-  size_t consumed = 0;
-  try {
-    values.reserve(values.size() + arguments.size());
-    while (consumed < arguments.size()) {
-      const auto i = consumed++;
-      values.emplace_back(to_ivalue(
-          arguments[i].real_type(), words[i], build_version, target_version));
-    }
-  } catch (...) {
-    for (; consumed < arguments.size(); ++consumed) {
-      discard_boxed(
-          arguments[consumed].real_type(), words[consumed], target_version);
-    }
-    throw;
-  }
-}
-
 class StableIValueBoxedKernel : public c10::OperatorKernel {
  public:
   StableIValueBoxedKernel(
@@ -598,19 +488,33 @@ class StableIValueBoxedKernel : public c10::OperatorKernel {
     auto ministack =
         std::make_unique<StableIValue[]>(std::max(num_arguments, num_returns));
 
-    box_stack(
-        schema.arguments(),
-        *stack,
-        ministack.get(),
-        extension_build_version_,
-        extension_target_version_);
+    for (const auto idx : c10::irange(num_arguments)) {
+      const auto ministack_idx = num_arguments - idx - 1;
+      const c10::TypePtr& arg_type =
+          schema.arguments()[ministack_idx].real_type();
+      ministack[ministack_idx] = from_ivalue(
+          arg_type,
+          torch::jit::pop(stack),
+          extension_build_version_,
+          extension_target_version_);
+    }
+
+    // boxed function is going to take a stack of StableIValues, cast them to
+    // our schema values, and run the function and modify the StableIValue stack
     fn_(ministack.get(), num_arguments, num_returns);
-    unbox_stack(
-        schema.returns(),
-        ministack.get(),
-        *stack,
-        extension_build_version_,
-        extension_target_version_);
+
+    // read the output from the end of the stack and wrap that back into
+    // IValue from StableIValue
+    for (const auto idx : c10::irange(num_returns)) {
+      const c10::TypePtr& ret_type = schema.returns()[idx].real_type();
+      torch::jit::push(
+          stack,
+          to_ivalue(
+              ret_type,
+              ministack[idx],
+              extension_build_version_,
+              extension_target_version_));
+    }
   }
 
  private:
@@ -800,6 +704,8 @@ static void call_dispatcher(
   const auto op =
       c10::Dispatcher::singleton().findSchemaOrThrow(opName, overloadName);
   const auto& schema = op.schema();
+  const auto num_returns = schema.returns().size();
+  const auto num_arguments = schema.arguments().size();
 
   torch::jit::Stack ivalue_stack;
   // Check if we need an adapter for this operation
@@ -812,21 +718,37 @@ static void call_dispatcher(
     ivalue_stack = (*adapter)(
         schema, stack, extension_build_version, extension_target_version);
   } else {
-    unbox_stack(
-        schema.arguments(),
-        stack,
-        ivalue_stack,
-        extension_build_version,
-        extension_target_version);
+    // No adapter needed - convert directly using the current schema.
+    // we will only need max(num_args, num_returns)
+    ivalue_stack.reserve(std::max(num_arguments, num_returns));
+
+    // convert StableIValue stack to c10::IValue stack
+    for (const auto idx : c10::irange(num_arguments)) {
+      auto stable_ivalue = stack[idx];
+      auto arg_type = schema.arguments()[idx].real_type();
+      torch::jit::push(
+          ivalue_stack,
+          to_ivalue(
+              arg_type,
+              stable_ivalue,
+              extension_build_version,
+              extension_target_version));
+    }
   }
 
   op.callBoxed(ivalue_stack);
-  box_stack(
-      schema.returns(),
-      ivalue_stack,
-      stack,
-      extension_build_version,
-      extension_target_version);
+
+  // there should then be num_returns IValues on the stack, which
+  // we will convert to StableIValue and repopulate user input stack
+  for (const auto idx : c10::irange(num_returns)) {
+    const auto stack_idx = num_returns - idx - 1;
+    const c10::TypePtr& ret_type = schema.returns()[stack_idx].real_type();
+    stack[stack_idx] = from_ivalue(
+        ret_type,
+        torch::jit::pop(ivalue_stack),
+        extension_build_version,
+        extension_target_version);
+  }
 }
 
 AOTITorchError aoti_torch_call_dispatcher(

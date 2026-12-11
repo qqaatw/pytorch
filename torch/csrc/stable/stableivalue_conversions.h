@@ -131,31 +131,8 @@ struct FromImpl<HeaderOnlyScalar> {
       bool /*is_internal*/) noexcept {
     return val.release();
   }
-
-  static void discard(StableIValue value) noexcept {
-    HeaderOnlyScalar::reclaim(value);
-  }
 };
 #endif
-
-// Immediate values need no cleanup. Owning conversions supply discard() for
-// unwinding a partially boxed or unboxed container without allocating.
-template <typename T, typename = void>
-inline constexpr bool owns_boxed_value_v = false;
-
-template <typename T>
-inline constexpr bool owns_boxed_value_v<
-    T,
-    std::void_t<decltype(FromImpl<T>::discard(StableIValue{}))>> = true;
-
-template <typename T>
-void discard_boxed(StableIValue value) {
-  if constexpr (owns_boxed_value_v<T>) {
-    if (value != 0) {
-      FromImpl<T>::discard(value);
-    }
-  }
-}
 
 // Specialization for torch::headeronly::ScalarType => StableIValue
 // Note that we call into the shim to translate between the user's
@@ -350,30 +327,17 @@ struct FromImpl<std::optional<T>> {
     }
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
 
+    const StableIValue value = detail::FromImpl<T>::call(
+        val.value(), extension_build_version, is_internal);
+
     StableIValue* ivalue_ptr = nullptr;
     TORCH_ERROR_CODE_CHECK(torch_new_stable_ivalue(&ivalue_ptr));
-    try {
-      *ivalue_ptr = detail::FromImpl<T>::call(
-          val.value(), extension_build_version, is_internal);
-    } catch (...) {
-      TORCH_ERROR_CODE_CHECK(torch_delete_stable_ivalue(ivalue_ptr));
-      throw;
-    }
+    *ivalue_ptr = value;
     return torch::stable::detail::from(ivalue_ptr);
 #else
     return torch::stable::detail::from(
         new StableIValue(detail::FromImpl<T>::call(
             val.value(), extension_build_version, is_internal)));
-#endif
-  }
-
-  static void discard(StableIValue value) {
-    auto* ptr = detail::to<StableIValue*>(value);
-    discard_boxed<T>(*ptr);
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
-    TORCH_ERROR_CODE_CHECK(torch_delete_stable_ivalue(ptr));
-#else
-    delete ptr;
 #endif
   }
 };
@@ -391,11 +355,6 @@ struct FromImpl<torch::stable::Tensor> {
         aoti_torch_new_tensor_handle(val.get(), &new_ath));
     return torch::stable::detail::from(new_ath);
   }
-
-  static void discard(StableIValue value) {
-    STABLE_TORCH_ERROR_CODE_CHECK(
-        aoti_torch_delete_tensor_object(detail::to<AtenTensorHandle>(value)));
-  }
 };
 
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
@@ -407,10 +366,6 @@ struct FromImpl<torch::stable::SymInt> {
       [[maybe_unused]] uint64_t extension_build_version,
       [[maybe_unused]] bool is_internal) {
     return detail::from(torch::stable::SymInt(val).release());
-  }
-
-  static void discard(StableIValue value) {
-    torch::stable::SymInt::reclaim(detail::to<int64_t>(value));
   }
 };
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
@@ -428,11 +383,6 @@ struct FromImpl<torch::stable::Generator> {
     STABLE_TORCH_ERROR_CODE_CHECK(
         torch_new_generator_handle(val.get(), &new_gen));
     return torch::stable::detail::from(new_gen);
-  }
-
-  static void discard(StableIValue value) {
-    STABLE_TORCH_ERROR_CODE_CHECK(
-        torch_delete_generator(detail::to<AtenGeneratorHandle>(value)));
   }
 };
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
@@ -516,41 +466,22 @@ struct FromImpl<torch::headeronly::HeaderOnlyArrayRef<T>> {
       const torch::headeronly::HeaderOnlyArrayRef<T>& val,
       [[maybe_unused]] uint64_t extension_build_version,
       [[maybe_unused]] bool is_internal) {
-    StableListHandle list = nullptr;
-    STABLE_TORCH_ERROR_CODE_CHECK(
-        torch_new_list_reserve_size(val.size(), &list));
+    StableListHandle new_list_handle = nullptr;
     try {
+      STABLE_TORCH_ERROR_CODE_CHECK(
+          torch_new_list_reserve_size(val.size(), &new_list_handle));
       for (const auto& elem : val) {
-        const auto word = detail::from(elem);
-        try {
-          STABLE_TORCH_ERROR_CODE_CHECK(torch_list_push_back(list, word));
-        } catch (...) {
-          discard_boxed<T>(word);
-          throw;
-        }
+        STABLE_TORCH_ERROR_CODE_CHECK(torch_list_push_back(
+            new_list_handle, torch::stable::detail::from(elem)));
       }
-    } catch (...) {
-      discard_from(list, 0);
+      return torch::stable::detail::from(new_list_handle);
+    } catch (const std::runtime_error&) {
+      if (new_list_handle != nullptr) {
+        // clean up memory if an error was thrown
+        STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_list(new_list_handle));
+      }
       throw;
     }
-    return detail::from(list);
-  }
-
-  static void discard_from(StableListHandle list, size_t first) {
-    if constexpr (owns_boxed_value_v<T>) {
-      size_t size = 0;
-      STABLE_TORCH_ERROR_CODE_CHECK(torch_list_size(list, &size));
-      for (size_t i = first; i < size; ++i) {
-        StableIValue word = 0;
-        STABLE_TORCH_ERROR_CODE_CHECK(torch_list_get_item(list, i, &word));
-        discard_boxed<T>(word);
-      }
-    }
-    STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_list(list));
-  }
-
-  static void discard(StableIValue value) {
-    discard_from(detail::to<StableListHandle>(value), 0);
   }
 };
 
@@ -565,10 +496,6 @@ struct FromImpl<std::vector<T>> {
       [[maybe_unused]] bool is_internal) {
     return torch::stable::detail::from<
         torch::headeronly::HeaderOnlyArrayRef<T>>(val);
-  }
-
-  static void discard(StableIValue value) {
-    FromImpl<torch::headeronly::HeaderOnlyArrayRef<T>>::discard(value);
   }
 };
 
@@ -606,11 +533,6 @@ struct FromImpl<std::string> {
     STABLE_TORCH_ERROR_CODE_CHECK(
         torch_new_string_handle(val.c_str(), val.length(), &handle))
     return torch::stable::detail::from(handle);
-  }
-
-  static void discard(StableIValue value) {
-    STABLE_TORCH_ERROR_CODE_CHECK(
-        torch_delete_string(detail::to<StringHandle>(value)));
   }
 };
 
@@ -798,14 +720,17 @@ struct ToImpl<std::optional<T>> {
     if (sivp == nullptr) {
       return {};
     }
+    auto inner_val =
+        detail::ToImpl<T>::call(*sivp, extension_build_version, is_internal);
+
+// free the memory associated with StableIValue* sivp
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
-    std::unique_ptr<StableIValue, decltype(&torch_delete_stable_ivalue)> owner(
-        sivp, torch_delete_stable_ivalue);
+    TORCH_ERROR_CODE_CHECK(torch_delete_stable_ivalue(sivp));
 #else
-    std::unique_ptr<StableIValue> owner(sivp);
+    delete sivp;
 #endif
-    return std::make_optional<T>(
-        detail::ToImpl<T>::call(*sivp, extension_build_version, is_internal));
+
+    return std::make_optional(inner_val);
   }
 };
 
@@ -944,23 +869,21 @@ struct ToImpl<std::vector<T>> {
       [[maybe_unused]] bool is_internal) {
     auto list_handle = torch::stable::detail::to<StableListHandle>(val);
     size_t size = 0;
-    size_t consumed = 0;
     try {
       STABLE_TORCH_ERROR_CODE_CHECK(torch_list_size(list_handle, &size));
       std::vector<T> result;
       result.reserve(size);
-      while (consumed < size) {
+      for (size_t i = 0; i < size; i++) {
         StableIValue element = 0;
         STABLE_TORCH_ERROR_CODE_CHECK(
-            torch_list_get_item(list_handle, consumed, &element));
-        ++consumed;
-        result.push_back(detail::to<T>(element));
+            torch_list_get_item(list_handle, i, &element));
+        result.push_back(torch::stable::detail::to<T>(element));
       }
       STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_list(list_handle));
       return result;
-    } catch (...) {
-      FromImpl<torch::headeronly::HeaderOnlyArrayRef<T>>::discard_from(
-          list_handle, consumed);
+    } catch (const std::runtime_error&) {
+      // clean up memory if an exception is thrown, and rethrow
+      STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_list(list_handle));
       throw;
     }
   }

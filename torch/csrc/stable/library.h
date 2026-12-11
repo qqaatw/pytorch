@@ -183,20 +183,7 @@ template <class... T, std::size_t... I>
 std::tuple<T...> unbox_to_tuple_impl(
     StableIValue* stack,
     std::index_sequence<I...> /*unused*/) {
-  if constexpr ((owns_boxed_value_v<T> || ...)) {
-    size_t consumed = 0;
-    try {
-      return std::tuple<T...>{[&] {
-        ++consumed;
-        return to<T>(stack[I]);
-      }()...};
-    } catch (...) {
-      ((I >= consumed ? discard_boxed<T>(stack[I]) : void()), ...);
-      throw;
-    }
-  } else {
-    return std::make_tuple(to<T>(stack[I])...);
-  }
+  return std::make_tuple(to<T>(stack[I])...);
 }
 
 template <class... T>
@@ -210,17 +197,7 @@ void box_from_tuple_impl(
     StableIValue* stack,
     std::tuple<T...> vals,
     std::index_sequence<I...> /*unused*/) {
-  if constexpr ((owns_boxed_value_v<T> || ...)) {
-    size_t written = 0;
-    try {
-      ((stack[I] = from(std::move(std::get<I>(vals))), ++written), ...);
-    } catch (...) {
-      ((I < written ? discard_boxed<T>(stack[I]) : void()), ...);
-      throw;
-    }
-  } else {
-    ((stack[I] = from<T>(std::get<I>(vals))), ...);
-  }
+  ((stack[I] = from(std::move(std::get<I>(vals)))), ...);
 }
 
 template <class... T>
